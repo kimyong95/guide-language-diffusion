@@ -112,7 +112,7 @@ class Pipeline:
             reasoning_effort: str | None, Qwen's chat-template thinking budget, e.g. "medium"; None leaves the
                 template's default
             seed: int
-            **kwargs: passed to sglang.Engine, such as mem_fraction_static
+            **kwargs: passed to sglang.Engine
 
         Raises:
             KeyError: SAMPLING_PARAMS has no such model, or not its mode
@@ -130,6 +130,7 @@ class Pipeline:
             cuda_graph_max_bs_decode=256,
             disable_custom_all_reduce=os.environ.get("NCCL_P2P_DISABLE") == "1",
             enable_memory_saver=True,
+            mem_fraction_static=0.7,
             **kwargs,
         )
         self.engine.release_memory_occupation([GPU_MEMORY_TYPE_KV_CACHE])
