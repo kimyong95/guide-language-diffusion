@@ -94,6 +94,8 @@ def kv_cache(engine):
     """
     engine.resume_memory_occupation([GPU_MEMORY_TYPE_KV_CACHE])
     yield
+    # The scheduler can still hold the last batch after its outputs return, failing release's idle assert.
+    engine.loop.run_until_complete(engine.tokenizer_manager.flush_cache(timeout_s=60))
     engine.release_memory_occupation([GPU_MEMORY_TYPE_KV_CACHE])
 
 

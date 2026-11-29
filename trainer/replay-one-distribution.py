@@ -2,14 +2,16 @@
 config.model.name inside SGLang, no mixture and no training.
 
 The base distribution p_base starts as the task's prompt. Each of config.L steps samples config.M responses from it and
-evaluates each once. Every combination of config.E of the step's config.K distinct responses of the highest finite
-rewards is an eval distribution p_i, prompts_with_rewards of them. On the step's finite responses x_j, each eval
-distribution's own config.E in-context responses excluded from its fit, guide.md M fits each eval distribution's β_i by
-its Newton update from β_i = 0:
-    β_i ← β_i + (E_{q_i}[r] - E_{p_i}[r]) / Var_{p_i}[r]
-where q_ij ∝ p_i(x_j) / p_base(x_j) and p_i(x_j; β_i) ∝ exp(β_i r_j), all exact sequence likelihoods under the base
-distribution and eval distributions. The base distribution's own β is 0, so at the end of the step the eval
-distribution of the highest β becomes the base distribution only when that β is positive.
+evaluates each once. The step's top stories are its config.K distinct stories of the highest finite rewards, and each of
+their config.E-combinations, best first, makes one candidate distribution p_i, prompts_with_rewards of them. On the same
+dataset for every candidate distribution, the step's finite responses x_j whose story is none of the top stories, with
+rewards r_j normalized to zero mean and unit variance over the dataset, guide.md's distribution selection estimates each
+candidate distribution's expected reward R_i by importance sampling with exact sequence likelihoods under the base
+distribution and candidate distributions, by config.p_ratio_normalize:
+    raw: R_i = mean_j p_i(x_j) / p_base(x_j) r_j
+    snis: R_i = Σ_j φ_ij r_j, φ_ij = (p_i(x_j) / p_base(x_j)) / Σ_k p_i(x_k) / p_base(x_k)
+    truncated: R_i = Σ_j φ̃_ij r_j, φ̃_ij = min(φ_ij, 1/√M) / Σ_k min(φ_ik, 1/√M), M the dataset's size (Ionides 2008)
+At the end of the step the candidate distribution of the highest R_i becomes the base distribution.
 
 Responses are sampled under RAW_SAMPLING_PARAMS: temperature 1, without top-k, top-p, min-p or penalties, so that
 p_base(x_j) is the exact likelihood of sampling x_j.
@@ -27,7 +29,7 @@ import torch
 import wandb
 from absl import flags
 from ml_collections import config_flags
-from scipy.special import logsumexp
+from scipy.special import logsumexp, softmax
 
 from trainer.base import BaseTrainer
 
@@ -43,36 +45,41 @@ class Trainer(BaseTrainer):
         self.pipeline.sampling_params = RAW_SAMPLING_PARAMS
 
     @staticmethod
-    def fit_betas(log_p: np.ndarray, log_p_base: np.ndarray, rewards: np.ndarray, mask: np.ndarray, iterations: int = 100) -> np.ndarray:
-        """guide.md's β_i of each distribution i, by its Newton update from β_i = 0:
-        β_i ← β_i + (E_{q_i}[r] - E_{p_i}[r]) / Var_{p_i}[r], with q_ij ∝ p_i(x_j) / p_base(x_j) and
-        p_i(x_j; β_i) ∝ exp(β_i r_j) over the x_j of mask_i. An update stops once Var_{p_i}[r] is 0.
+    def expected_rewards(log_p: np.ndarray, log_p_base: np.ndarray, rewards: np.ndarray, p_ratio_normalize: str) -> np.ndarray:
+        """guide.md's importance sampling estimate R_i of each distribution i's expected reward, by p_ratio_normalize:
+            raw: R_i = mean_j p_i(x_j) / p_base(x_j) r_j
+            snis: R_i = Σ_j φ_ij r_j, φ_ij = (p_i(x_j) / p_base(x_j)) / Σ_k p_i(x_k) / p_base(x_k)
+            truncated: R_i = Σ_j φ̃_ij r_j, φ̃_ij = min(φ_ij, 1/√M) / Σ_k min(φ_ik, 1/√M) (Ionides 2008)
 
         Args:
             log_p: (N, M) float, log p_i(x_j)
             log_p_base: (M,) float, log p_base(x_j)
             rewards: (M,) float, r_j
-            mask: (N, M) bool, whether x_j enters distribution i's fit, True for at least one j per i
-            iterations: int, Newton updates
+            p_ratio_normalize: str, "raw", "snis" or "truncated"
 
         Returns:
             (N,) float
         """
-        log_q = np.where(mask, log_p - log_p_base, -np.inf)
-        q = np.exp(log_q - logsumexp(log_q, axis=1, keepdims=True))
-        E_q = q @ rewards
-        betas = np.zeros(len(log_p))
-        for _ in range(iterations):
-            log_p_beta = np.where(mask, betas[:, None] * rewards, -np.inf)
-            p_beta = np.exp(log_p_beta - logsumexp(log_p_beta, axis=1, keepdims=True))
-            E_p = p_beta @ rewards
-            Var_p = (p_beta * (rewards - E_p[:, None]) ** 2).sum(1)
-            betas = betas + np.divide(E_q - E_p, Var_p, out=np.zeros_like(E_q), where=Var_p > 0)
-        return betas
+        log_ratio = log_p - log_p_base
+        M = log_ratio.shape[1]
+        if p_ratio_normalize == "raw":
+            log_R, sign = logsumexp(log_ratio, axis=1, b=rewards, return_sign=True)
+            return sign * np.exp(log_R) / M
+        elif p_ratio_normalize == "snis":
+            phi = softmax(log_ratio, axis=1)
+            return phi @ rewards
+        elif p_ratio_normalize == "truncated":
+            phi = softmax(log_ratio, axis=1)
+            phi = np.minimum(phi, 1 / np.sqrt(M))
+            phi = phi / phi.sum(axis=1, keepdims=True)
+            return phi @ rewards
+        else:
+            raise ValueError(f"unknown p_ratio_normalize {p_ratio_normalize!r}")
 
     def run(self):
-        """Runs config.L steps of sampling config.M responses from the base distribution, evaluating them, fitting β on
-        them, and replacing the base distribution by the eval distribution of the highest β when it is positive."""
+        """Runs config.L steps of sampling config.M responses from the base distribution, evaluating them, estimating
+        on them the expected reward of the candidate distributions of the config.E-combinations of the step's config.K
+        top stories, and replacing the base distribution by the candidate distribution of the highest."""
         task, L, M, K, E = self.task, self.config.L, self.config.M, self.config.K, self.config.E
         base_distribution = task.prompt()
 
@@ -81,29 +88,25 @@ class Trainer(BaseTrainer):
             rewards = np.array(task.evaluate(responses), dtype=np.float64)
             finite_indices = np.flatnonzero(np.isfinite(rewards))
 
-            top, top_stories = [], set()
+            top_data = {}
             for j in finite_indices[np.argsort(-rewards[finite_indices], kind="stable")]:
-                if responses[j].strip() not in top_stories:
-                    top.append(int(j))
-                    top_stories.add(responses[j].strip())
-                if len(top) == K:
-                    break
+                if len(top_data) < K:
+                    top_data.setdefault(responses[j].strip(), float(rewards[j]))
 
-            eval_distributions, betas = [], np.zeros(0)
-            if len(top) >= E and len(finite_indices) >= E + 2:
-                all_in_context_indices = [sorted(indices) for indices in itertools.combinations(top, E)]
-                eval_distributions = [task.prompts_with_rewards([responses[j] for j in indices], rewards[indices].tolist()) for indices in all_in_context_indices]
-                mask = np.array([[j not in indices for j in finite_indices] for indices in all_in_context_indices])
-                log_p = self.pipeline.log_probs(eval_distributions + [base_distribution], [responses[j] for j in finite_indices]).numpy()
-                betas = self.fit_betas(log_p[:-1], log_p[-1], rewards[finite_indices], mask)
+            all_in_context_stories = list(itertools.combinations(top_data, E))
+            dataset_indices = [j for j in finite_indices if responses[j].strip() not in top_data]
+            if all_in_context_stories and dataset_indices:
+                candidate_distributions = [task.prompts_with_rewards(list(stories), [top_data[story] for story in stories]) for stories in all_in_context_stories]
+                log_p = self.pipeline.log_probs(candidate_distributions + [base_distribution], [responses[j] for j in dataset_indices]).numpy()
+                dataset_rewards = rewards[dataset_indices]
+                dataset_rewards = (dataset_rewards - dataset_rewards.mean()) / (dataset_rewards.std() or 1.0)
+                i = int(np.argmax(self.expected_rewards(log_p[:-1], log_p[-1], dataset_rewards, self.config.p_ratio_normalize)))
+                base_distribution = candidate_distributions[i]
 
             objective_evaluations = (l + 1) * M
             rewards = torch.tensor(rewards, dtype=torch.float64)
             self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards)
             self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses)
-
-            if len(betas) and betas.max() > 0:
-                base_distribution = eval_distributions[int(np.argmax(betas))]
 
         wandb.finish()
 

@@ -11,8 +11,9 @@ def get_config():
 
     config.L = 100  # number of steps
     config.M = 100  # number of new samples per step
-    config.K = 5    # number of top distinct samples whose E-combinations are the candidates
-    config.E = 3    # number of in-context examples per distribution
+    config.K = 5    # number of the step's top stories per step
+    config.E = 4    # number of in-context examples per candidate distribution, one E-combination of the top stories each
+    config.p_ratio_normalize = "snis"
 
     config.model = ml_collections.ConfigDict()
     config.model.name = "qwen3.5-4b"

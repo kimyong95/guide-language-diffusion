@@ -1,8 +1,8 @@
+import itertools
+import math
 import random
 
 import torch
-from accelerate.utils import broadcast
-from peft import LoraConfig, get_peft_model
 from torch.utils.data import DataLoader, Dataset
 
 
@@ -72,6 +72,10 @@ class DistributedDataloader(DataLoader):
 class LoraMixin:
 
     def setup_lora_and_optimizer(self):
+        # Imported here as the pixi environment has neither, and only LoRA training needs them.
+        from accelerate.utils import broadcast
+        from peft import LoraConfig, get_peft_model
+
         self.lora_config = LoraConfig(
             r=self.config.lora.r,
             lora_alpha=self.config.lora.lora_alpha,
@@ -87,3 +91,71 @@ class LoraMixin:
         broadcast([parameter.data for parameter in self.trainable_parameters])
         self.optimizer = torch.optim.AdamW(self.trainable_parameters, lr=self.config.train.learning_rate)
         self.optimizer = self.accelerator.prepare(self.optimizer)
+
+
+class CombinationIter:
+    """The E-combinations of the stories added so far with pairwise distinct rewards, handed out best first, each at
+    most once over the object's life.
+
+    The stories are ranked by reward, highest first, ties in the order they were added. A combination holds E stories
+    of strictly decreasing reward in rank order, and the combinations come in lexicographic order of their ranks: the
+    first is the highest-ranked story, then the highest-ranked story of a lower reward, and so on down to E stories;
+    each next one moves the last story that can still move to its next lower-ranked option. So the best story stays in
+    every combination until all combinations with it are used, then the second best leads, and so on. Two stories of
+    the same reward are never in one combination, but each can be in different ones.
+
+    take hands out the next unused combinations in this order and marks them used, so no combination is handed out
+    twice, even as add grows the stories and changes their ranking.
+
+    Attributes:
+        E: int, stories per combination
+        data: dict of str to float, each distinct story added and its reward, in the order added
+        used: set of frozenset of str, the stories of each combination handed out
+    """
+
+    def __init__(self, E: int):
+        """
+        Args:
+            E: int, stories per combination
+        """
+        self.E, self.data, self.used = E, {}, set()
+
+    def add(self, responses, rewards):
+        """Adds each response's story, the response stripped, with its reward, skipping non-finite rewards and stories
+        already added.
+
+        Args:
+            responses: list (M) of str
+            rewards: (M,) float, each response's reward
+        """
+        for response, reward in zip(responses, rewards):
+            if math.isfinite(reward):
+                self.data.setdefault(response.strip(), float(reward))
+
+    def take(self, N: int) -> list[tuple[str, ...]]:
+        """The next N unused combinations, fewer when fewer remain, each marked used.
+
+        Args:
+            N: int, combinations to hand out
+
+        Returns:
+            list of tuple of E str, each combination's stories from the highest reward to the lowest
+        """
+        return list(itertools.islice(self._unused(), N))
+
+    def _unused(self):
+        """Yields the unused combinations in order, marking each used as it is yielded."""
+        ranked = sorted(self.data, key=self.data.get, reverse=True)
+
+        def extend(combination, start):
+            if len(combination) == self.E:
+                yield combination
+                return
+            for k in range(start, len(ranked)):
+                if not combination or self.data[ranked[k]] < self.data[combination[-1]]:
+                    yield from extend(combination + (ranked[k],), k + 1)
+
+        for combination in extend((), 0):
+            if frozenset(combination) not in self.used:
+                self.used.add(frozenset(combination))
+                yield combination
