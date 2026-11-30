@@ -105,7 +105,7 @@ class Trainer(BaseTrainer):
         base_distributions, w = [task.prompt()], np.ones(1)
 
         for l in range(L):
-            responses = self.pipeline.group_generate([base_distributions] * M, [w.tolist()] * M)
+            responses = self.pipeline.group_generate([base_distributions] * M, [w.tolist()] * M, "sum")
             rewards = np.array(task.evaluate(responses), dtype=np.float64)
             finite_indices = np.flatnonzero(np.isfinite(rewards))
 

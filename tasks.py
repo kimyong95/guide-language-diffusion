@@ -149,9 +149,9 @@ class Aerodynamic:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
 
     def extract_code(self, response: str) -> str | None:
-        """Returns the last code block stripped of its python tag, or None without code."""
+        """Returns the longest code block stripped of its python tag, or None without code."""
         codes = self.CODE_BLOCK.findall(response)
-        return (codes[-1].strip() or None) if codes else None
+        return (max(codes, key=len).strip() or None) if codes else None
 
     def evaluate(self, responses: list[str]) -> list[float]:
         """Evaluates the responses with evaluate_one_async, concurrency at a time, blocking until all are done.
@@ -464,7 +464,7 @@ class ScsTask:
     conditioned sampling (SCS), followed by solutions from previous attempts for SCS's later generations. There is no
     seed program.
 
-    A response's code is its last code block. The problem's evaluator runs the code's function in a fresh subprocess
+    A response's code is its longest code block. The problem's evaluator runs the code's function in a fresh subprocess
     killed after MAX_EXECUTION_TIME, concurrency at a time, and validates what it returns. The metric is the
     problem's config's conf_metric_name; the reward is reward_sign * metric, so a higher reward is better whether the
     problem maximises or minimises its metric.
@@ -533,9 +533,9 @@ class ScsTask:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))  # The paper leaves two blank lines between solutions.
 
     def extract_code(self, response: str) -> str | None:
-        """The response's last code block, its python tag dropped, stripped; None without one."""
+        """The response's longest code block, its python tag dropped, stripped; None without one."""
         codes = self.CODE_BLOCK.findall(response)
-        return codes[-1].strip() if codes else None
+        return max(codes, key=len).strip() if codes else None
 
     def evaluate_one(self, code: str | None) -> float:
         """reward_sign * the metric of what the code's function returns; -inf without code, when the evaluator rejects
@@ -968,7 +968,7 @@ class AnalogueCircuit:
     alone for the first generation of sequential conditioned sampling (SCS), followed by netlists from previous attempts
     with their rewards for its later generations.
 
-    A response's netlist is its last code block, PySpice code defining circuit. It runs in its own process of
+    A response's netlist is its longest code block, PySpice code defining circuit. It runs in its own process of
     EVALUATE_PYTHON, the pixi environment analogcoder's, killed after TIMEOUT seconds, concurrency at a time, as one
     trial of AnalogCoder-Pro's sizing study, circuit_optimizer_helper.objective, at the netlist's own values: the
     inputs are biased at the voltage find_dc_operating_point picks for Vout near half the supply, and evaluate_circuit
@@ -1082,9 +1082,9 @@ class AnalogueCircuit:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
     def extract_code(self, response: str) -> str | None:
-        """The response's last code block, its python tag dropped, stripped; None without one."""
+        """The response's longest code block, its python tag dropped, stripped; None without one."""
         codes = self.CODE_BLOCK.findall(response)
-        return (codes[-1].strip() or None) if codes else None
+        return (max(codes, key=len).strip() or None) if codes else None
 
     def evaluate(self, responses: list[str]) -> list[float]:
         """Evaluates the responses with evaluate_one_async, concurrency at a time, blocking until all are done.
@@ -1261,10 +1261,10 @@ class SymbolicRegression:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
 
     def extract_code(self, response: str) -> str | None:
-        """Extracts candidate code from the last code block, valid Python response, or LLM-SR completion."""
+        """Extracts candidate code from the longest code block, valid Python response, or LLM-SR completion."""
         codes = self.CODE_BLOCK.findall(response)
         if codes:
-            return textwrap.dedent(codes[-1]).strip() or None
+            return textwrap.dedent(max(codes, key=len)).strip() or None
         if not response.strip():
             return None
         dedented = textwrap.dedent(response).strip()
@@ -1297,8 +1297,11 @@ class SymbolicRegression:
         else:
             body = code if code.startswith((" ", "\t")) else textwrap.indent(code, "    ")
             version_generated = 1
-        new_function, program = llmsr_evaluator._sample_to_program(body, version_generated, self.template, self.function_to_evolve)
-        if not new_function.body.strip() or llmsr_evaluator._calls_ancestor(program, self.function_to_evolve):
+        try:
+            new_function, program = llmsr_evaluator._sample_to_program(body, version_generated, self.template, self.function_to_evolve)
+            if not new_function.body.strip() or llmsr_evaluator._calls_ancestor(program, self.function_to_evolve):
+                return None
+        except SyntaxError:  # The spliced program can fail to tokenize, e.g. on inconsistent indentation.
             return None
         return program
 
