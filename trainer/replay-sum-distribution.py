@@ -17,7 +17,7 @@ and fits the weights of their sum mixture π(x; w) = Σ_i w_i p_i(x), maximizing
 At the end of the step π(x; w*) becomes the base distribution.
 
 The base distribution is the sum mixture π(x; w) of its distributions p_k, so p_base(x_j) = Σ_k w_k p_k(x_j). It is
-sampled by SumLogitProcessor, each token from max(0, Σ_k w_k p_k(y_t | y_<t)) renormalized, under RAW_SAMPLING_PARAMS:
+sampled by the pipeline's group_generate, each token from max(0, Σ_k w_k p_k(y_t | y_<t)) renormalized, under RAW_SAMPLING_PARAMS:
 temperature 1, without top-k, top-p, min-p or penalties, as log_probs scores.
 
 Every step logs every reward and response to wandb, -inf and "" included.
@@ -35,7 +35,6 @@ from absl import flags
 from ml_collections import config_flags
 from scipy.special import logsumexp, softmax
 
-from extend_sglang import SumLogitProcessor
 from trainer.base import BaseTrainer
 
 FLAGS = flags.FLAGS
@@ -106,7 +105,7 @@ class Trainer(BaseTrainer):
         base_distributions, w = [task.prompt()], np.ones(1)
 
         for l in range(L):
-            responses = self.pipeline.group_generate([base_distributions] * M, [w.tolist()] * M, group_logit_processor=SumLogitProcessor)
+            responses = self.pipeline.group_generate([base_distributions] * M, [w.tolist()] * M)
             rewards = np.array(task.evaluate(responses), dtype=np.float64)
             finite_indices = np.flatnonzero(np.isfinite(rewards))
 

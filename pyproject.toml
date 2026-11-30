@@ -12,7 +12,6 @@ dependencies = [
     "transformers==5.19.*",
     "wandb",
     "ml-collections",
-    "math-verify==0.9.*",
     "pandas",
     "matplotlib",
     "numpy",
@@ -33,11 +32,8 @@ dependencies = [
     "gemmi",
     "vina>=1.2.4",
 
-    # Math
-    "math-verify",
-
-    # Meta^n
-    "pulp>=2.8",
+    # Crystal
+    "pymatgen",
 ]
 
 [tool.pixi.workspace]
@@ -61,17 +57,47 @@ torchaudio = { version = "==2.11.0.dev20261126", index = "https://download.pytor
 
 [tool.pixi.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-PYTHONPATH = "$PIXI_WORKSPACE_ROOT:$PIXI_WORKSPACE_ROOT/packages/code_evo_simple_baselines:$PIXI_WORKSPACE_ROOT/packages/meta-n"
-# conda-forge's ca-certificates, for TLS clients such as wandb's Go core that otherwise read only the system's
+PYTHONPATH = "$PIXI_WORKSPACE_ROOT:$PIXI_WORKSPACE_ROOT/packages/code_evo_simple_baselines"
 SSL_CERT_FILE = "$CONDA_PREFIX/ssl/cacert.pem"
 
-# Uni-Dock gets its own environment because conda-forge builds it for CUDA 12 only.
-[tool.pixi.feature.unidock.dependencies]
-unidock = "1.2.*"
-cuda-compat = "12.9.*"
+################# MatLLMSearch #################
 
-[tool.pixi.feature.unidock.activation.env]
+[tool.pixi.feature.matllmsearch.dependencies]
+python = "3.12.*"
+cuda-compat = "13.3.*"
+cuda-compat-impl = "==610.43.02"  # the default environment's, as an MPS server and its clients share one libcuda
+
+[tool.pixi.feature.matllmsearch.pypi-dependencies]
+vllm = "*"
+chgnet = "*"
+pymatgen = "*"
+litellm = "*"
+openai = "*"
+weave = "*"
+pandas = "*"
+matplotlib = "*"
+seaborn = "*"
+pyyaml = "*"
+tqdm = "*"
+
+[tool.pixi.feature.matllmsearch.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+################ AnalogCoder-Pro ################
+
+[tool.pixi.feature.analogcoder.dependencies]
+python = "3.10.*"
+ngspice = "38.*"
+
+[tool.pixi.feature.analogcoder.pypi-dependencies]
+PySpice = ">=1.5"
+optuna = ">=4.0,<5"
+numpy = ">=1.24"
+matplotlib = ">=3.7"
+scipy = ">=1.10"
+pandas = ">=2.0"
+openai = ">=1.16.1"
+
 [tool.pixi.environments]
-unidock = { features = ["unidock"], no-default-feature = true }
+matllmsearch = { features = ["matllmsearch"], no-default-feature = true }
+analogcoder = { features = ["analogcoder"], no-default-feature = true }

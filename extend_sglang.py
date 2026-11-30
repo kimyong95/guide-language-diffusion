@@ -1,5 +1,5 @@
 """SGLang 0.5.23 extended with group generation: requests sharing custom_params["group"] sample the same tokens, each
-from guide.md's product mixture of the group's requests under their sampling parameters, and are scheduled together.
+from the sum mixture of the group's requests under their sampling parameters, and are scheduled together.
 
 GroupLogitProcessor samples each group's token and gives it to all of its requests. GroupEngine's scheduler keeps a
 group's requests in the same batches: GroupPrefillAdder prefills them through SGLang's chunked prefill, each up to its
@@ -8,7 +8,6 @@ together.
 """
 
 import functools
-import math
 import types
 
 import torch
@@ -59,44 +58,28 @@ def sample_tokens(probs, all_sampling_params):
 
 
 class GroupLogitProcessor(CustomLogitProcessor):
-    """Samples each group's next token from guide.md's mixture of its requests under the group's sampling parameters,
-    as SGLang's Sampler samples a request's, and leaves it the only finite logit in each of the group's rows.
+    """Samples each group's next token from the sum mixture of its requests under the group's sampling parameters, as
+    SGLang's Sampler samples a request's, and leaves it the only finite logit in each of the group's rows.
 
-    The mixture is guided_log_probs of p_k, the model under the group's request k after SGLang's penalties and before
-    any temperature, top-k, top-p or min-p, of the weights w_k of the requests' utilities. The temperature, top-k,
-    top-p and min-p then apply to the mixture. A row's custom_params hold its group, the group's size G, and its
-    request's utility.
+    The mixture is max(0, Σ_k w_k p_k) renormalized, of p_k, the model under the group's request k after SGLang's
+    penalties and before any temperature, top-k, top-p or min-p, and w_k, the request's weight. The temperature,
+    top-k, top-p and min-p then apply to the mixture. A row's custom_params hold its group, the group's size G, and
+    its request's weight.
     """
 
     @staticmethod
-    def weights(utilities):
-        """guide.md's weights w* of a group's mixture: maximising Σ_k w_k u_k with Σ_k w_k = 1 and the mean w_k²
-        equal to 1; uniform when the utilities are all equal.
-
-        Args:
-            utilities: list (G) of float, each request's utility u_k, such as its β
-
-        Returns:
-            list (G) of float, 1/G + √(G - 1/G) (u_k - ū) / √(Σ_j (u_j - ū)²)
-        """
-        G = len(utilities)
-        mean = sum(utilities) / G
-        norm = math.sqrt(sum((u - mean) ** 2 for u in utilities))
-        return [1 / G + (0.0 if norm == 0 else math.sqrt(G - 1 / G) * (u - mean) / norm) for u in utilities]
-
-    @staticmethod
-    def guided_log_probs(logits, groups_rows, groups_weights):
-        """Each group's log of guide.md's product mixture Π_k p_k^(w_k) of its rows' p_k, unnormalized.
+    def guided_log_probs(logits, groups_weights):
+        """Each group's log of the sum mixture max(0, Σ_k w_k p_k) of its rows' p_k, renormalized.
 
         Args:
             logits: (B, V), one row per request
-            groups_rows: (H, B) float, 1 at each of a group's rows, 0 elsewhere, H groups
-            groups_weights: (H, B) float, a group's weight w_k at each of its rows, 0 elsewhere
+            groups_weights: (H, B) float, a group's weight w_k at each of its rows, 0 elsewhere, H groups
 
         Returns:
-            (H, V) float, Σ_k w_k log p_k
+            (H, V) float
         """
-        return groups_weights @ logits.float().log_softmax(-1)
+        p_guided = (groups_weights @ logits.float().softmax(-1)).clamp(min=0)
+        return (p_guided / p_guided.sum(1, keepdim=True)).log()
 
     def __call__(self, logits, custom_param_list):
         """
@@ -127,51 +110,11 @@ class GroupLogitProcessor(CustomLogitProcessor):
         # Every TP rank samples on its own, so this must be deterministic.
         rows_group = torch.tensor([group_indices[params["group"]] for params in custom_param_list], device=logits.device)
         groups_rows = torch.nn.functional.one_hot(rows_group).T.float()
-        row_weights = [0.0] * len(rows)
-        for members in groups.values():
-            for i, weight in zip(members, self.weights([custom_param_list[i]["utility"] for i in members])):
-                row_weights[i] = weight
-        groups_weights = groups_rows * torch.tensor(row_weights, device=logits.device)
-        log_p_guided = self.guided_log_probs(logits[rows], groups_rows, groups_weights) / temperatures[:, None]
+        groups_weights = groups_rows * torch.tensor([params["weight"] for params in custom_param_list], device=logits.device)
+        log_p_guided = self.guided_log_probs(logits[rows], groups_weights) / temperatures[:, None]
         tokens = sample_tokens(log_p_guided.softmax(-1), all_sampling_params)
         logits[rows] = torch.full_like(logits[rows], float("-inf")).scatter_(1, tokens[rows_group, None].long(), 0)
         return logits
-
-
-class WeightLogitProcessor(GroupLogitProcessor):
-    """GroupLogitProcessor whose requests' utilities are their weights w_k, of its product mixture."""
-
-    weights = staticmethod(lambda utilities: utilities)
-
-
-class SumLogitProcessor(WeightLogitProcessor):
-    """WeightLogitProcessor of the sum mixture, max(0, Σ_k w_k p_k) renormalized."""
-
-    @staticmethod
-    def guided_log_probs(logits, groups_rows, groups_weights):
-        p_guided = (groups_weights @ logits.float().softmax(-1)).clamp(min=0)
-        return (p_guided / p_guided.sum(1, keepdim=True)).log()
-
-
-class ProductLogitProcessor(WeightLogitProcessor):
-    """WeightLogitProcessor of the product mixture, Π_k p_k^(w_k) renormalized, without clipping."""
-
-    @staticmethod
-    def guided_log_probs(logits, groups_rows, groups_weights):
-        return groups_weights @ logits.float().log_softmax(-1)
-
-
-class PowerMeanLogitProcessor(WeightLogitProcessor):
-    """WeightLogitProcessor of the power mean mixture of order RHO, max(0, Σ_k w_k p_k^RHO)^(1/RHO) renormalized: the sum
-    mixture at RHO = 1, the product mixture as RHO → 0.
-    """
-
-    RHO = 0.5
-
-    @classmethod
-    def guided_log_probs(cls, logits, groups_rows, groups_weights):
-        log_p = logits.float().log_softmax(-1)
-        return (groups_weights @ (cls.RHO * log_p).exp()).clamp(min=0).log() / cls.RHO
 
 
 class GroupPrefillAdder(PrefillAdder):

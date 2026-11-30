@@ -1,11 +1,15 @@
+import atexit
+import ctypes
 import math
 import os
 import random
+import shutil
+import subprocess
 import sys
+import tempfile
 import numpy as np
 import torch
 import wandb
-from pipeline import Pipeline
 import tasks
 
 
@@ -14,6 +18,7 @@ class BaseTrainer:
 
     def __init__(self, config):
         self.config = config
+        self.setup_mps()
         self.setup_wandb()
         self.setup_task()
         self.setup_pipeline()
@@ -31,6 +36,29 @@ class BaseTrainer:
         np.random.seed(self.config.seed)
         torch.manual_seed(self.config.seed)
 
+    def setup_mps(self):
+        """Starts a private MPS daemon on the visible GPUs and makes this process and its children its clients, so
+        they share each GPU, as exclusive-process compute mode requires.
+
+        The daemon is started with the caller's CUDA_VISIBLE_DEVICES and serves only those GPUs, which its clients
+        number from 0, so CUDA_VISIBLE_DEVICES is then renumbered 0, ..., n - 1 for its n GPUs, or left unset. CUDA
+        must not be initialized yet, as it reads CUDA_VISIBLE_DEVICES once per process. The daemon quits at exit.
+        """
+
+        assert ctypes.CDLL("libcuda.so.1").cuDeviceGetCount(ctypes.byref(ctypes.c_int())) == 3, "CUDA is already initialized; import SGLang only after setup_mps"  # 3 is CUDA_ERROR_NOT_INITIALIZED, returned until cuInit.
+        pipe_directory = tempfile.mkdtemp(prefix="mps-pipe-", dir="/tmp")  # A socket path must fit in 108 characters.
+        log_directory = tempfile.mkdtemp(prefix="mps-log-", dir="/tmp")
+        os.environ.update(CUDA_MPS_PIPE_DIRECTORY=pipe_directory, CUDA_MPS_LOG_DIRECTORY=log_directory)
+        subprocess.run(["nvidia-cuda-mps-control", "-d"], check=True)
+
+        def stop_mps():
+            subprocess.run(["nvidia-cuda-mps-control"], input=b"quit\n")
+            shutil.rmtree(pipe_directory, ignore_errors=True)
+            shutil.rmtree(log_directory, ignore_errors=True)
+
+        atexit.register(stop_mps)
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(torch.cuda.device_count()))
+
     def setup_wandb(self):
         wandb.init(project="guide-language-diffusion", name=self.config.run_name, config=self.config.to_dict())
 
@@ -39,6 +67,7 @@ class BaseTrainer:
 
     def setup_pipeline(self, **kwargs):
         """Builds config.model's SGLang pipeline; kwargs go to sglang.Engine."""
+        from pipeline import Pipeline  # Importing SGLang initializes CUDA, so only after setup_mps.
         cfg = self.config.model
         self.pipeline = Pipeline(cfg.name, cfg.max_new_tokens,enable_thinking=cfg.enable_thinking, reasoning_effort=cfg.reasoning_effort, seed=self.config.seed, **kwargs)
         self.task.pipeline = self.pipeline

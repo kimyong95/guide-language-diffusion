@@ -215,34 +215,32 @@ class Pipeline:
         log_P = [sum(logprob for logprob, _, _ in output["meta_info"]["input_token_logprobs"][1:]) for output in outputs]
         return torch.tensor(log_P, dtype=torch.float64).view(len(prompts), len(responses))
 
-    def group_generate(self, all_prompts, all_utilities, group_logit_processor=GroupLogitProcessor):
-        """Samples one response per group of prompts, each token from group_logit_processor's mixture of the group's
+    def group_generate(self, all_prompts, all_weights):
+        """Samples one response per group of prompts, each token from GroupLogitProcessor's sum mixture of the group's
         prompts under the pipeline's sampling_params, each response of max_new_tokens at most.
 
         Over a group of G prompts, p_k is the model's next-token distribution under prompt k after its repetition and
-        presence penalties and before its temperature, and w are group_logit_processor's weights of the prompts'
-        utilities. GroupLogitProcessor's mixture is guide.md's product Π_k p_k^(w_k), of w summing to 1. The
-        temperature, top-k, top-p and min-p apply to the mixture as they do in generate, so a group of one prompt
-        samples as generate does.
+        presence penalties and before its temperature, and w_k is its weight. The mixture is max(0, Σ_k w_k p_k)
+        renormalized; the temperature, top-k, top-p and min-p apply to it as they do in generate, so a group of one
+        prompt of positive weight samples as generate does.
 
         Args:
             all_prompts: list (B) of list (G_b) of str, each group's prompts
-            all_utilities: list (B) of list (G_b) of float, each group's prompts' utilities, such as β
-            group_logit_processor: GroupLogitProcessor or a subclass of it, sampling the mixture
+            all_weights: list (B) of list (G_b) of float, each group's prompts' weights w_k
 
         Returns:
             list (B) of str, each response after strip_thinking
         """
         input_ids, sampling_params, group_starts = [], [], []
-        for prompts, utilities in zip(all_prompts, all_utilities):
+        for prompts, weights in zip(all_prompts, all_weights):
             prompt_tokens = self.apply_chat_template(prompts, enable_thinking=self.enable_thinking, reasoning_effort=self.reasoning_effort)
             group_starts.append(len(input_ids))
             input_ids += prompt_tokens
             custom_params = {"group": uuid.uuid4().hex, "size": len(prompts)}
             sampling_params += [
-                {**self.sampling_params, "max_new_tokens": self.max_new_tokens, "custom_params": {**custom_params, "utility": utility}}
-                for utility in utilities
+                {**self.sampling_params, "max_new_tokens": self.max_new_tokens, "custom_params": {**custom_params, "weight": weight}}
+                for weight in weights
             ]
         with kv_cache(self.engine):
-            outputs = self.engine.generate(input_ids=input_ids, sampling_params=sampling_params, custom_logit_processor=group_logit_processor.to_str())
+            outputs = self.engine.generate(input_ids=input_ids, sampling_params=sampling_params, custom_logit_processor=GroupLogitProcessor.to_str())
         return [self.strip_thinking(outputs[group_start]["text"]) for group_start in group_starts]

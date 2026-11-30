@@ -1,29 +1,32 @@
 import ast
 import asyncio
+import atexit
 import concurrent.futures
 import csv
 import glob
-import gzip
 import hashlib
 import importlib
+import importlib.util
 import inspect
 import json
 import math
 import os
-import pickle
+import queue
+import random
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
 import uuid
 import numpy as np
+import pandas as pd
 import shapely
 import torch
 import trimesh
 from baselines.problems.problem_utils import PROBLEMS_DIR, ProblemConfig
 from pymatgen.core import Composition, Structure
-from pymatgen.entries.computed_entries import ComputedStructureEntry
 from secret_tasks import Docking2RGP, Docking3EML, Docking3PBL
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -47,6 +50,27 @@ async def subprocess_run(args, input=None, **kwargs):
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, args)
     return stdout
+
+
+def load_module(path: str, without_relative_imports: bool = False):
+    """Executes the Python file at path as a new module, outside sys.modules.
+
+    Args:
+        path: str
+        without_relative_imports: bool, whether to leave out the file's module-level relative imports, so that it runs
+          outside its package
+
+    Returns:
+        types.ModuleType
+    """
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    module = importlib.util.module_from_spec(spec)
+    with open(path) as file:
+        tree = ast.parse(file.read(), path)
+    if without_relative_imports:
+        tree.body = [node for node in tree.body if not (isinstance(node, ast.ImportFrom) and node.level)]
+    exec(compile(tree, path, "exec"), module.__dict__)
+    return module
 
 
 class Aerodynamic:
@@ -676,103 +700,173 @@ class Story:
 
 class CrystalStructurePrediction:
     """The ground state of COMPOUND, which a subclass sets, a crystal structure prediction (CSP) task of MatLLMSearch
-    (Gan et al., 2025), scored as its CSP mode scores a structure.
+    (Gan et al., 2025), prompted and scored as its CSP mode is.
 
-    The prompts are MatLLMSearch's CSP prompt without references, for the first generation of sequential conditioned
-    sampling (SCS), and IN_CONTEXT_PROMPT_TEMPLATE with references and their rewards for its later generations. There
-    is no seed structure. [ours] A response proposes one structure, in POSCAR within a code block instead of
-    MatLLMSearch's JSON of several, and the prompt names the metric.
+    The prompts are MatLLMSearch's CSP prompt, PROMPT_PATTERN_CSP of its config.py, for REPRODUCTION_SIZE structures in
+    its JSON of POSCAR strings, with structures for reference as its StructureGenerator writes them: up to PARENT_SIZE
+    seeds drawn at random for the first generation of sequential conditioned sampling (SCS), and the previous
+    responses' structures, highest reward first and without their E_d, for its later generations. The seeds are
+    MatLLMSearch's CSP seeds, the first MAX_SEEDS structures of SEED_PATH, shuffled with RANDOM_SEED, of COMPOUND's
+    composition or unit-cell pattern. [ours] REPRODUCTION_SIZE is 1 instead of MatLLMSearch's 5, and its seed loader's
+    filter of 3 to 6 elements, which leaves binary compounds without seeds, is not applied.
 
-    A response's structure is its last code block parsed by pymatgen as POSCAR. It is valid when MatLLMSearch's
-    StructureGenerator keeps it, with at least one atom, a volume below 30 Å³ per atom and a 3D periodic lattice, and
-    when its composition is exactly COMPOUND, as MatLLMSearch's matches_composition requires. [ours] MatLLMSearch also
-    keeps structures of other elements in COMPOUND's unit-cell pattern; this task does not.
+    A response's structure is the first one MatLLMSearch's StructureGenerator keeps from it whose composition is exactly
+    COMPOUND, as matches_composition requires: a "poscar" JSON string, its escapes undone, its element and count lines
+    rebuilt from its coordinate lines' elements, parsed by pymatgen, with at least one atom, a volume below 30 Å³ per
+    atom and a 3D periodic lattice. [ours] MatLLMSearch keeps every such structure, and those of other elements in
+    COMPOUND's unit-cell pattern too.
 
-    A valid structure is relaxed as MatLLMSearch's StabilityCalculator relaxes it: CHGNet 0.3.0 with graph cutoffs of
-    6 Å for atoms and 3 Å for bonds, FIRE with the cell relaxed to forces of 0.1 eV/Å in at most 500 steps. Its
-    decomposition energy E_d is the CHGNet energy of the relaxed structure above PHASE_DIAGRAM_PATH, the Materials
-    Project's patched phase diagram of 2023-02-07, in eV/atom, negative below the hull. The reward is -E_d. [ours] Each
-    relaxation runs on CPU in its own process of RELAX_PYTHON, the pixi environment matllmsearch's, killed after
-    RELAX_TIMEOUT seconds, concurrency at a time.
+    A structure is scored by MatLLMSearch's own MaterialsOracle, constructed as its CSP mode constructs it, on the first
+    visible GPU: its StabilityCalculator relaxes the structure with CHGNet 0.3.0, graph cutoffs of 6 Å for atoms and
+    3 Å for bonds, FIRE with the cell relaxed to forces of 0.1 eV/Å in at most 500 steps, and its EHullCalculator takes
+    the decomposition energy E_d of the relaxed structure above PHASE_DIAGRAM_PATH, the Materials Project's patched
+    phase diagram of 2023-02-07, in eV/atom, negative below the hull. The reward is -E_d; -inf when the oracle finds
+    the structure invalid, its CHGNet energy before relaxation or its E_d not finite, or its relaxation over
+    MatLLMSearch's 120 s limit, which MatLLMSearch applies only once the relaxation ends.
+
+    Each of concurrency long-lived processes of ORACLE_PYTHON, the pixi environment matllmsearch's, holds its own
+    MaterialsOracle, its own CHGNet on one GPU and its own phase diagram in memory, and scores one structure at a time.
+    Oracle i takes visible GPU i modulo their number, its CUDA_VISIBLE_DEVICES counting from 0 as the clients of an
+    MPS daemon on the visible GPUs count them, as trainer/base.py's start_mps provides. An oracle that exits or gives
+    no reply within TIMEOUT seconds is restarted on the same GPU, its structure scoring -inf; all are killed at exit.
+
+    Attributes:
+        concurrency: int, structures scored at once
+        composition: Composition, COMPOUND's
+        prompt_template: str, MatLLMSearch's PROMPT_PATTERN_CSP
+        data_loader: module, MatLLMSearch's data_loader.py, for its composition matching
+        structure_generator: MatLLMSearch's StructureGenerator for fmt "poscar", without its LLM, for its POSCAR
+          strings and parsing
+        seeds:list of Structure, MatLLMSearch's CSP seeds of COMPOUND
+        oracles: queue.Queue of subprocess.Popen, the idle ORACLE_SCRIPT processes
     """
 
     COMPOUND = None  # The unit cell's composition, e.g. "KZnF3".
-    PROMPT_TEMPLATE = inspect.cleandoc("""
-        You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict the ground state crystal structure of {compound}.
-
-        Propose a physically realistic polymorph that might represent the ground state (lowest energy) structure for {compound}. Consider different space groups, coordination environments, and bonding motifs that would minimize the total energy.
-
-        Key considerations for the structure:
-        1. Ensure proper atomic coordination based on chemical principles
-        2. Maintain reasonable bond lengths and angles
-        3. Avoid isolated atoms, overlapping atoms, or unrealistic coordination environments
-        4. Consider common structure types observed in similar compounds
-        5. Apply knowledge of electronegativity and ionic radius to predict reasonable structures
-
-        The structure is relaxed with CHGNet before scoring. The metric is the decomposition energy E_d, the energy above the Materials Project convex hull in eV/atom; lower is better.
-
-        Write the structure in POSCAR format, its unit cell holding exactly {compound}, within a ``` block.
-    """)
-    IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
-        {instruction}
-        Here are some example solutions from previous attempts, please improve on them:
-
-        {item}
-
-        Please now provide your new, better solution.
-    """)
-    IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
-        # Solution {index}:
-        ```
-        {poscar}
-        ```
-        This solution, solution {index}, got a decomposition energy E_d of {metric} eV/atom.
-    """)
-    CODE_BLOCK = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
-    PHASE_DIAGRAM_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "packages/MatLLMSearch/data/2023-02-07-ppd-mp.pkl.gz")
+    MATLLMSEARCH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "packages/MatLLMSearch")
+    SEED_PATH = os.path.join(MATLLMSEARCH_DIR, "data/band_gap_processed_5000.csv")
+    RANDOM_SEED = 42
+    MAX_SEEDS = 50
+    PARENT_SIZE = 2
+    REPRODUCTION_SIZE = 1
+    PHASE_DIAGRAM_PATH = os.path.join(MATLLMSEARCH_DIR, "data/2023-02-07-ppd-mp.pkl.gz")
     # CHGNet's nvidia-ml-py3 overwrites the pynvml module SGLang needs, so CHGNet lives in its own environment.
-    RELAX_PYTHON = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pixi/envs/matllmsearch/bin/python")
-    RELAX_TIMEOUT = 600.0
-    RELAX_SCRIPT = inspect.cleandoc("""
+    ORACLE_PYTHON = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pixi/envs/matllmsearch/bin/python")
+    # The environment's own activation value, whose libcuda matches the MPS server's.
+    ORACLE_LD_LIBRARY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pixi/envs/matllmsearch/cuda-compat")
+    TIMEOUT = 600.0
+    ORACLE_SCRIPT = inspect.cleandoc("""
         import json
+        import os
         import sys
 
-        def relax(structure_json):
-            import torch
-            from chgnet.graph import CrystalGraphConverter
-            from chgnet.model import CHGNet, StructOptimizer
-            from pymatgen.core import Structure
-            torch.set_num_threads(1)
-            chgnet = CHGNet.load(use_device="cpu", verbose=False)
-            chgnet.graph_converter = CrystalGraphConverter(atom_graph_cutoff=6, bond_graph_cutoff=3, algorithm="fast", on_isolated_atoms="warn")
-            structure = StructOptimizer(model=chgnet, use_device="cpu").relax(Structure.from_str(structure_json, fmt="json"), verbose=False)["final_structure"]
-            return {"structure": structure.as_dict(), "energy": float(chgnet.predict_structure(structure)["e"]) * structure.num_sites}
+        replies = os.fdopen(os.dup(1), "w")
+        os.dup2(2, 1)  # MatLLMSearch, CHGNet and ASE print their progress to stdout.
+        sys.path.insert(0, sys.argv[1])
+        from pymatgen.core import Structure
+        from src.utils.materials_oracle import MaterialsOracle
 
-        try:
-            from monty.json import MontyEncoder
-            print(json.dumps(relax(sys.stdin.read()), cls=MontyEncoder))
-        except Exception as exception:
-            print(json.dumps({"error": repr(exception)}))
+        oracle = MaterialsOracle(opt_goal="e_hull_distance", mlip="orb-v3", ppd_path=sys.argv[2], device="cuda")
+        print(json.dumps({"ready": True}), file=replies, flush=True)
+        for line in sys.stdin:
+            try:
+                [evaluation] = oracle.evaluate([Structure.from_str(line, fmt="json")])
+                reply = {"valid": bool(evaluation.valid), "objective": float(evaluation.objective)}
+            except Exception as exception:
+                reply = {"error": repr(exception)}
+            print(json.dumps(reply), file=replies, flush=True)
     """)
 
     def __init__(self, concurrency: int):
-        """Loads PHASE_DIAGRAM_PATH.
+        """Loads MatLLMSearch's prompt template, its data_loader.py, its StructureGenerator and its CSP seeds, and
+        starts concurrency oracles, blocking until all are ready.
 
         Args:
-            concurrency: int, structures relaxed at once, each in its own process
+            concurrency: int, structures scored at once, each by its own oracle process
+
+        Raises:
+            TimeoutError: an oracle is not ready within TIMEOUT seconds
+            EOFError: an oracle exits while starting
         """
         self.concurrency = concurrency
         self.composition = Composition(self.COMPOUND)
-        with gzip.open(self.PHASE_DIAGRAM_PATH, "rb") as f:
-            self.phase_diagram = pickle.load(f)
+        self.prompt_template = load_module(os.path.join(self.MATLLMSEARCH_DIR, "src/utils/config.py")).PROMPT_PATTERN_CSP
+        self.data_loader = load_module(os.path.join(self.MATLLMSEARCH_DIR, "src/utils/data_loader.py"))
+        StructureGenerator = load_module(os.path.join(self.MATLLMSEARCH_DIR, "src/utils/structure_generator.py"), without_relative_imports=True).StructureGenerator
+        self.structure_generator = StructureGenerator.__new__(StructureGenerator)  # Its __init__ builds its LLM.
+        self.structure_generator.fmt = "poscar"
+        self.seeds = self.load_seeds()
+        devices = [str(i) for i in range(torch.cuda.device_count())]
+        self.oracles = queue.Queue()
+        atexit.register(self.close)
+        for oracle in [self.launch_oracle(devices[i % len(devices)]) for i in range(concurrency)]:
+            self.read_reply(oracle)
+            self.oracles.put(oracle)
+
+    def launch_oracle(self, device: str) -> subprocess.Popen:
+        """Starts ORACLE_SCRIPT in a new process of ORACLE_PYTHON on the device, as its CUDA_VISIBLE_DEVICES, without
+        the caller's PYTHONPATH and with ORACLE_LD_LIBRARY_PATH as LD_LIBRARY_PATH; it replies {"ready": true} once its
+        MaterialsOracle is built.
+
+        Returns:
+            subprocess.Popen, with the device as its attribute device
+        """
+        env = {
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "CUDA_VISIBLE_DEVICES": device, "LD_LIBRARY_PATH": self.ORACLE_LD_LIBRARY_PATH, "OMP_NUM_THREADS": "1",
+        }
+        oracle = subprocess.Popen(
+            [self.ORACLE_PYTHON, "-c", self.ORACLE_SCRIPT, self.MATLLMSEARCH_DIR, self.PHASE_DIAGRAM_PATH], cwd=self.MATLLMSEARCH_DIR,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, bufsize=0,
+        )
+        oracle.device = device
+        return oracle
+
+    def close(self):
+        """Kills every idle oracle; registered at construction to run at exit, before the MPS daemon quits."""
+        while not self.oracles.empty():
+            oracle = self.oracles.get()
+            oracle.kill()
+            oracle.wait()
+
+    def read_reply(self, oracle: subprocess.Popen) -> dict:
+        """The oracle's next reply, one JSON line, waiting at most TIMEOUT seconds.
+
+        Raises:
+            TimeoutError: no reply within TIMEOUT seconds
+            EOFError: the oracle exited
+        """
+        if not select.select([oracle.stdout], [], [], self.TIMEOUT)[0]:
+            raise TimeoutError(f"no reply within {self.TIMEOUT} s")
+        line = oracle.stdout.readline()
+        if not line:
+            raise EOFError(f"oracle exited with code {oracle.wait()}")
+        return json.loads(line)
+
+    def load_seeds(self) -> list[Structure]:
+        """MatLLMSearch's CSP seeds of COMPOUND, as its MatLLMSearchCSP._load_target_compound_structures loads them
+        without the filter of 3 to 6 elements.
+
+        Returns:
+            list (≤ MAX_SEEDS) of Structure, SEED_PATH's structures shuffled with RANDOM_SEED, of COMPOUND's composition
+            or unit-cell pattern
+        """
+        df = pd.read_csv(self.SEED_PATH)
+        df["structure"] = df["structure"].apply(lambda x: Structure.from_str(x, fmt="json") if pd.notna(x) else None)
+        df = df.dropna(subset=["structure"]).sample(frac=1, random_state=self.RANDOM_SEED)
+        seeds = [
+            structure for structure in df["structure"]
+            if self.data_loader.matches_unit_cell_pattern(structure.composition, self.composition)
+            or self.data_loader.matches_composition(structure.composition, self.composition)
+        ]
+        return seeds[:self.MAX_SEEDS]
 
     def prompt(self) -> str:
-        """PROMPT_TEMPLATE for COMPOUND, the prompt of SCS's first generation."""
-        return self.PROMPT_TEMPLATE.format(compound=self.COMPOUND)
+        """prompt_with_references of up to PARENT_SIZE seeds drawn at random, the prompt of SCS's first generation."""
+        return self.prompt_with_references(random.sample(self.seeds, min(self.PARENT_SIZE, len(self.seeds))))
 
     def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
-        """Every response's structure as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
-        with its E_d, numbered from 1 in the given order, for SCS's later generations.
+        """prompt_with_references of the responses' structures, highest reward first as MatLLMSearch ranks its parents,
+        the earlier first on ties, for SCS's later generations; the rewards are not shown.
 
         Args:
             responses: list (G) of str, G ≥ 1, each holding a valid structure
@@ -781,30 +875,24 @@ class CrystalStructurePrediction:
         Returns:
             str
         """
-        in_contexts = []
-        for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, poscar=self.extract_poscar(response)))
-        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
+        ranked = sorted(zip(rewards, responses), key=lambda item: item[0], reverse=True)
+        return self.prompt_with_references([self.parse_structure(response) for _, response in ranked])
 
-    def extract_poscar(self, response: str) -> str | None:
-        """The response's last code block without its opening line's tag, stripped; None without one."""
-        codes = self.CODE_BLOCK.findall(response)
-        return (codes[-1].strip() or None) if codes else None
+    def prompt_with_references(self, structures: list[Structure]) -> str:
+        """PROMPT_PATTERN_CSP for COMPOUND and REPRODUCTION_SIZE, with the structures for reference in the JSON that
+        MatLLMSearch's StructureGenerator._structures_to_json writes: each one's reduced formula and its
+        StructureGenerator._to_poscar_string, keyed by its index."""
+        references = {str(i): {"formula": structure.composition.reduced_formula, "poscar": self.structure_generator._to_poscar_string(structure)} for i, structure in enumerate(structures)}
+        return self.prompt_template.format(compound=self.COMPOUND, rep_size=self.REPRODUCTION_SIZE, fmt="poscar", input=json.dumps(references, indent=2))
 
     def parse_structure(self, response: str) -> Structure | None:
-        """The response's structure when it is valid, else None."""
-        poscar = self.extract_poscar(response)
-        if not poscar:
-            return None
-        try:
-            structure = Structure.from_str(poscar, fmt="poscar")
-            valid = structure.num_sites > 0 and 0 < structure.volume < 30 * structure.num_sites and structure.is_3d_periodic
-        except Exception:
-            return None
-        return structure if valid and structure.composition == self.composition else None
+        """The first structure MatLLMSearch's StructureGenerator._parse_single_response keeps from the response whose
+        composition is exactly COMPOUND; None without one."""
+        structures = self.structure_generator._parse_single_response(response)
+        return next((structure for structure in structures if self.data_loader.matches_composition(structure.composition, self.composition)), None)
 
     def evaluate(self, responses: list[str]) -> list[float]:
-        """Evaluates the responses with evaluate_one_async, concurrency at a time, blocking until all are done.
+        """Evaluates the responses with evaluate_one, concurrency at a time, blocking until all are done.
 
         Args:
             responses: list (N) of str
@@ -812,44 +900,44 @@ class CrystalStructurePrediction:
         Returns:
             list (N) of float, each response's -E_d in eV/atom, higher is better; -inf where it is invalid or fails
         """
-        semaphore = asyncio.Semaphore(self.concurrency)
+        with concurrent.futures.ThreadPoolExecutor(self.concurrency) as executor:
+            return list(executor.map(self.evaluate_one, responses))
 
-        async def evaluate_async():
-            return await asyncio.gather(*(self.evaluate_one_async(response, semaphore) for response in responses))
-
-        return asyncio.run(evaluate_async())
-
-    async def evaluate_one_async(self, response: str, semaphore: asyncio.Semaphore) -> float:
-        """Relaxes the response's structure with RELAX_SCRIPT in a new process of RELAX_PYTHON, without the caller's
-        LD_LIBRARY_PATH and PYTHONPATH, and returns its -E_d.
+    def evaluate_one(self, response: str) -> float:
+        """Scores the response's structure on an idle oracle, which is restarted when it exits or gives no reply within
+        TIMEOUT seconds.
 
         Args:
-            response: str, its last code block a POSCAR
-            semaphore: asyncio.Semaphore, held during the relaxation
+            response: str, holding structures in MatLLMSearch's JSON
 
         Returns:
-            -E_d in eV/atom; -inf for an invalid structure, a nonfinite E_d or when any step raises, with exceptions
-            printed to stderr.
+            -E_d in eV/atom; -inf without a structure parse_structure keeps, for one the oracle finds invalid or when
+            any step raises, with exceptions printed to stderr.
+
+        Raises:
+            TimeoutError: a restarted oracle is not ready within TIMEOUT seconds
+            EOFError: a restarted oracle exits while starting
         """
         structure = self.parse_structure(response)
         if structure is None:
             return -math.inf
-        env = {**{k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "PYTHONPATH")}, "OMP_NUM_THREADS": "1"}
-        async with semaphore:
-            try:
-                stdout = await asyncio.wait_for(subprocess_run(
-                    [self.RELAX_PYTHON, "-c", self.RELAX_SCRIPT], input=structure.to_json().encode(), stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
-                ), self.RELAX_TIMEOUT)
-                relaxed = json.loads(stdout.decode().splitlines()[-1])
-                if "error" in relaxed:
-                    raise RuntimeError(relaxed["error"])
-                entry = ComputedStructureEntry(Structure.from_dict(relaxed["structure"]), relaxed["energy"])
-                Ed = float(self.phase_diagram.get_e_above_hull(entry, allow_negative=True))
-            except Exception as exception:
-                print(f"{type(self).__name__}.evaluate_one_async failed: {exception!r}", file=sys.stderr)
-                return -math.inf
-        return -Ed if math.isfinite(Ed) else -math.inf
+        oracle = self.oracles.get()
+        try:
+            oracle.stdin.write(structure.to_json().encode() + b"\n")
+            reply = self.read_reply(oracle)
+        except (OSError, TimeoutError, EOFError) as exception:
+            print(f"{type(self).__name__}.evaluate_one failed, restarting its oracle: {exception!r}", file=sys.stderr)
+            oracle.kill()
+            oracle.wait()
+            oracle = self.launch_oracle(oracle.device)
+            self.read_reply(oracle)
+            return -math.inf
+        finally:
+            self.oracles.put(oracle)
+        if "error" in reply:
+            print(f"{type(self).__name__}.evaluate_one failed: {reply['error']}", file=sys.stderr)
+            return -math.inf
+        return -reply["objective"] if reply["valid"] and math.isfinite(reply["objective"]) else -math.inf
 
 
 class CspKZnF3(CrystalStructurePrediction):
@@ -871,28 +959,24 @@ class CspAg6O2(CrystalStructurePrediction):
 
 
 class AnalogueCircuit:
-    """A sized opamp for task TASK_ID of AnalogCoder-Pro's (Lai et al., 2026) benchmark, which a subclass sets, scored
-    by the benchmark's sizing objective.
+    """An opamp's netlist for task TASK_ID of AnalogCoder-Pro's (Lai et al., 2026) benchmark, which a subclass sets,
+    scored by the benchmark's own sizing objective at the netlist's own values.
 
-    The prompts are AnalogCoder-Pro's own for its optimization tasks, prompt_template_optimize.md filled with the
-    task's row of problem_set.tsv, alone for the first generation of sequential conditioned sampling (SCS), followed by
-    solutions from previous attempts for its later generations. [ours] The prompt also names the sources the objective
-    reads and the metric, and there is no system prompt.
+    [ours] The prompts are PROMPT_TEMPLATE, the task's description in problem_set.tsv with what the objective needs,
+    alone for the first generation of sequential conditioned sampling (SCS), followed by netlists from previous attempts
+    with their rewards for its later generations.
 
-    A response's circuit is its last code block as AnalogCoder-Pro's run.py extracts it: blank lines dropped, PySpice's
-    imports added when missing, cut after the line calling circuit.simulator(). It runs in its own process of
-    EVALUATE_PYTHON, the pixi environment analogcoder's, with mosfet_model/model.py importable, killed after TIMEOUT
-    seconds, concurrency at a time. It is valid when it has Vinp
-    and Vinn sources and passes problem_check/Opamp.py, run.py's function check, both inputs biased at the voltage
-    circuit_optimizer_helper.find_dc_operating_point picks: every MOSFET conducts at least 10 µA and the differential
-    gain exceeds the common-mode gain. The reward is then circuit_optimizer_helper.evaluate_circuit's objective for
-    TARGET, the one run.py would size the circuit for, at the response's own sizing and that bias: the DC gain in dB,
-    the GBW in MHz with a 10 pF load, or the FoM, GBW in MHz × 100 pF / power in mW with a 100 pF load, GBW and FoM
-    multiplied by 1e-9 when the DC gain is below 1. [ours] There is no Bayesian sizing, and run.py's operating-region
-    warnings are not checked.
+    A response's netlist is its last code block, PySpice code defining circuit. It runs in its own process of
+    EVALUATE_PYTHON, the pixi environment analogcoder's, killed after TIMEOUT seconds, concurrency at a time, as one
+    trial of AnalogCoder-Pro's sizing study, circuit_optimizer_helper.objective, at the netlist's own values: the
+    inputs are biased at the voltage find_dc_operating_point picks for Vout near half the supply, and evaluate_circuit
+    measures TARGET, the objective run.py sizes the task for: the DC gain in dB, the GBW in MHz with a 10 pF load, or
+    the FoM, GBW in MHz × 100 pF / power in mW with a 100 pF load, GBW and FoM multiplied by 1e-9 when the DC gain is
+    below 1. A trial that fails, scoring the helper's failure score, is invalid. [ours] run.py's repair conversation,
+    its checks before sizing and the Bayesian sizing are left out.
 
     Attributes:
-        concurrency: int, circuits simulated at once
+        concurrency: int, netlists simulated at once
         target: str, "gain", "gbw" or "fom", read from the task's description as run.py's optimize_code reads it
         instruction: str, the prompt of SCS's first generation
     """
@@ -905,8 +989,24 @@ class AnalogueCircuit:
         "gbw": ("GBW", "MHz", "the gain-bandwidth product (GBW) in MHz, with a 10 pF load capacitor at Vout"),
         "fom": ("FoM", "MHz·pF/mW", "the figure of merit FoM = GBW (MHz) × load (pF) / power (mW), with a 100 pF load capacitor at Vout"),
     }
-    REQUIREMENTS_TEMPLATE = inspect.cleandoc("""
-        Name the supply source Vdd and the input sources Vinp and Vinn, e.g. circuit.V('dd', 'Vdd', circuit.gnd, 1.2) and circuit.V('inp', 'Vinp', circuit.gnd, 0.6).
+    PROMPT_TEMPLATE = inspect.cleandoc("""
+        Design {task}.
+
+        Write its netlist as PySpice code within a ```python block, starting as follows:
+        ```python
+        from PySpice.Spice.Netlist import Circuit
+        from PySpice.Unit import *
+        from model import nmos_params, pmos_params  # 45 nm MOSFETs, threshold voltage 0.22 V
+
+        circuit = Circuit('opamp')
+        circuit.model('nmos_model', 'nmos', **nmos_params)
+        circuit.model('pmos_model', 'pmos', **pmos_params)
+        circuit.V('dd', 'Vdd', circuit.gnd, 1.2)
+        circuit.V('inp', 'Vinp', circuit.gnd, 0.6)
+        circuit.V('inn', 'Vinn', circuit.gnd, 0.6)
+        # circuit.MOSFET(name, drain, gate, source, bulk, model='nmos_model', w=w, l=l)
+        ```
+        The output node is Vout. The inputs' DC voltage is then set for Vout near 0.6 V.
         The metric is {description}; higher is better.
     """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
@@ -924,74 +1024,50 @@ class AnalogueCircuit:
         ```
         This solution, solution {index}, got a {metric_name} of {metric} {unit}.
     """)
-    CODE_BLOCK = re.compile(r"```.*?\n(.*?)```", re.DOTALL)
+    CODE_BLOCK = re.compile(r"```(?:python)?\n?(.*?)```", re.DOTALL)
     EVALUATE_PYTHON = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pixi/envs/analogcoder/bin/python")
     EVALUATE_SCRIPT = inspect.cleandoc("""
         import json
         import sys
 
-        def evaluate(code_path, target, analog_coder_dir):
-            sys.path[:0] = [f"{analog_coder_dir}/mosfet_model", f"{analog_coder_dir}/optimize"]
-            import circuit_optimizer_helper as helper
+        import optuna
 
-            def build_circuit():
-                namespace = {}
-                exec(open(code_path).read(), namespace)
-                return namespace["circuit"]
+        code_path, target, analog_coder_dir = sys.argv[1:]
+        sys.path[:0] = [f"{analog_coder_dir}/mosfet_model", f"{analog_coder_dir}/optimize"]
+        import circuit_optimizer_helper as helper
 
-            circuit = build_circuit()
-            v_name = helper._find_input_source(circuit)
-            assert v_name is not None and "Vinn" in circuit.element_names, "no Vinp and Vinn sources"
-            vin = helper.find_dc_operating_point(circuit.simulator(), v_name, circuit)
+        def create_circuit(params):
+            namespace = {}
+            exec(open(code_path).read(), namespace)
+            return namespace["circuit"]
 
-            circuit = build_circuit()
-            for element in circuit.elements:  # run.py's check_function applies a common-mode 1 nV AC input.
-                if element.name.startswith("V") and any(str(pin.node).lower() in ("vinp", "vinn") for pin in element.pins):
-                    element.dc_value = f"dc {vin} ac 1n"
-            namespace = {"circuit": circuit, "simulator": circuit.simulator()}
-            exec("from PySpice.Unit import *", namespace)
-            try:
-                exec(open(f"{analog_coder_dir}/problem_check/Opamp.py").read(), namespace)
-            except SystemExit as exit:
-                assert exit.code == 0, "function check failed"
-
-            reward, info = helper.evaluate_circuit(helper.set_circuit_bias(build_circuit(), v_name, vin), target)
-            assert info and info["gain"] is not None, "evaluation failed"
-            return reward
-
-        try:
-            print(json.dumps({"reward": evaluate(*sys.argv[1:])}))
-        except Exception as exception:
-            print(json.dumps({"error": repr(exception)}))
+        reward = helper.objective(optuna.trial.FixedTrial({}), create_circuit, {}, target)
+        print(json.dumps({"reward": None if reward == helper._failure_score(target) else reward}))
     """)
 
     def __init__(self, concurrency: int):
         """Reads the task's row of problem_set.tsv into the prompt and target.
 
         Args:
-            concurrency: int, circuits simulated at once
+            concurrency: int, netlists simulated at once
         """
         self.concurrency = concurrency
         with open(f"{self.ANALOG_CODER_DIR}/problem_set.tsv") as f:
             row = next(row for row in csv.DictReader(f, delimiter="\t") if int(row["Id"]) == self.TASK_ID)
         task = row["Circuit"].lower()
         self.target = "gain" if "voltage gain" in task else "fom" if "gbw/power" in task else "gbw" if "gbw" in task else "fom"
-        with open(f"{self.ANALOG_CODER_DIR}/prompt_template_optimize.md") as f:
-            instruction = f.read().replace("[TASK]", row["Circuit"]).replace("[INPUT]", row["Input"].strip()).replace("[OUTPUT]", row["Output"].strip())
-        question, answer, after = instruction.rpartition("## Answer")
-        requirements = self.REQUIREMENTS_TEMPLATE.format(description=self.METRICS[self.target][2])
-        self.instruction = f"{question.rstrip()}\n\n{requirements}\n\n\n{answer}{after}"
+        self.instruction = self.PROMPT_TEMPLATE.format(task=row["Circuit"], description=self.METRICS[self.target][2])
 
     def prompt(self) -> str:
         """The instruction alone, the prompt of SCS's first generation."""
         return self.instruction
 
     def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
-        """Every response's code as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
+        """Every response's netlist as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
         with its reward in TARGET's unit, numbered from 1 in the given order, for SCS's later generations.
 
         Args:
-            responses: list (G) of str, G ≥ 1, each holding code
+            responses: list (G) of str, G ≥ 1, each holding a netlist
             rewards: list (G) of float, each response's evaluate, finite
 
         Returns:
@@ -1004,26 +1080,9 @@ class AnalogueCircuit:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
     def extract_code(self, response: str) -> str | None:
-        """The response's circuit code as run.py's extract_code takes it, from its last code block or from the whole
-        response when that is Python defining something; None otherwise."""
+        """The response's last code block, its python tag dropped, stripped; None without one."""
         codes = self.CODE_BLOCK.findall(response)
-        if codes:
-            code = codes[-1]
-        else:
-            try:
-                module = ast.parse(response.strip())
-            except SyntaxError:
-                return None
-            if not any(isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.FunctionDef, ast.ClassDef)) for node in module.body):
-                return None
-            code = response.strip()
-        code = "\n".join(line for line in code.split("\n") if line.strip())
-        for line in ["from PySpice.Spice.Netlist import Circuit", "from PySpice.Unit import *"]:
-            if line not in code:
-                code = f"{line}\n{code}"
-        lines = code.split("\n")
-        end = next((i + 1 for i, line in enumerate(lines) if "circuit.simulator()" in line), len(lines))
-        return "\n".join(lines[:end])
+        return (codes[-1].strip() or None) if codes else None
 
     def evaluate(self, responses: list[str]) -> list[float]:
         """Evaluates the responses with evaluate_one_async, concurrency at a time, blocking until all are done.
@@ -1042,7 +1101,7 @@ class AnalogueCircuit:
         return asyncio.run(evaluate_async())
 
     async def evaluate_one_async(self, response: str, semaphore: asyncio.Semaphore) -> float:
-        """Simulates the response's circuit with EVALUATE_SCRIPT in a new process of EVALUATE_PYTHON, without the
+        """Simulates the response's netlist with EVALUATE_SCRIPT in a new process of EVALUATE_PYTHON, without the
         caller's LD_LIBRARY_PATH and PYTHONPATH, and returns its TARGET objective.
 
         Args:
@@ -1050,7 +1109,7 @@ class AnalogueCircuit:
             semaphore: asyncio.Semaphore, held during the simulation
 
         Returns:
-            The objective; -inf without code, for an invalid circuit, a nonfinite objective or when any step raises,
+            The objective; -inf without code, for an invalid netlist, a nonfinite objective or when the process fails,
             with exceptions printed to stderr.
         """
         code = self.extract_code(response)
@@ -1066,14 +1125,11 @@ class AnalogueCircuit:
                         [self.EVALUATE_PYTHON, "-c", self.EVALUATE_SCRIPT, f"{home}/circuit.py", self.target, self.ANALOG_CODER_DIR],
                         cwd=home, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
                     ), self.TIMEOUT)
-                    result = json.loads(stdout.decode().splitlines()[-1])
-                    if "error" in result:
-                        raise RuntimeError(result["error"])
-                    reward = float(result["reward"])
+                    reward = json.loads(stdout.decode().splitlines()[-1])["reward"]
                 except Exception as exception:
                     print(f"{type(self).__name__}.evaluate_one_async failed: {exception!r}", file=sys.stderr)
                     return -math.inf
-        return reward if math.isfinite(reward) else -math.inf
+        return reward if reward is not None and math.isfinite(reward) else -math.inf
 
 
 class AnalogueCircuit54(AnalogueCircuit):
