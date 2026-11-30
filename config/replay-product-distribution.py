@@ -4,15 +4,15 @@ def get_config():
     config = ml_collections.ConfigDict()
 
     config.seed = 0
-    config.run_name = "replay-mul-distribution"
+    config.run_name = "replay-product-distribution"
     config.task = ml_collections.ConfigDict()
     config.task.name = "story"
     config.task.concurrency = 32
 
     config.L = 100  # number of steps
     config.M = 100  # number of new samples per step
-    config.N = 5    # number of distributions in the base distribution's product, at most
-    config.E = 4    # number of in-context examples of the new distribution, all_data's top stories of distinct rewards
+    config.N = 5    # number of candidate distributions per step, the best batch's next N combinations
+    config.E = 3    # number of in-context examples per candidate distribution, one E-combination of the best batch each
 
     config.model = ml_collections.ConfigDict()
     config.model.name = "qwen3.5-4b"
