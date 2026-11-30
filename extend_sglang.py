@@ -1,5 +1,5 @@
 """SGLang 0.5.23 extended with group generation: requests sharing custom_params["group"] sample the same tokens, each
-from the sum mixture of the group's requests under their sampling parameters, and are scheduled together.
+from the sum mixture or product of the group's requests under their sampling parameters, and are scheduled together.
 
 GroupLogitProcessor samples each group's token and gives it to all of its requests. GroupEngine's scheduler keeps a
 group's requests in the same batches: GroupPrefillAdder prefills them through SGLang's chunked prefill, each up to its
@@ -58,28 +58,41 @@ def sample_tokens(probs, all_sampling_params):
 
 
 class GroupLogitProcessor(CustomLogitProcessor):
-    """Samples each group's next token from the sum mixture of its requests under the group's sampling parameters, as
-    SGLang's Sampler samples a request's, and leaves it the only finite logit in each of the group's rows.
+    """Samples each group's next token from the sum mixture or product of its requests under the group's sampling
+    parameters, as SGLang's Sampler samples a request's, and leaves it the only finite logit in each of the group's rows.
 
-    The mixture is max(0, Σ_k w_k p_k) renormalized, of p_k, the model under the group's request k after SGLang's
-    penalties and before any temperature, top-k, top-p or min-p, and w_k, the request's weight. The temperature,
-    top-k, top-p and min-p then apply to the mixture. A row's custom_params hold its group, the group's size G, and
-    its request's weight.
+    The sum mixture is max(0, Σ_k w_k p_k) renormalized, the product Π_k p_k^w_k renormalized, of p_k, the model under
+    the group's request k after SGLang's penalties and before any temperature, top-k, top-p or min-p, and w_k, the
+    request's weight. The temperature, top-k, top-p and min-p then apply to it. A row's custom_params hold its group,
+    the group's size G, its mode, "sum" or "product", and its request's weight.
     """
 
     @staticmethod
-    def guided_log_probs(logits, groups_weights):
-        """Each group's log of the sum mixture max(0, Σ_k w_k p_k) of its rows' p_k, renormalized.
+    def guided_log_probs(logits, groups_weights, mode):
+        """Each group's log of its rows' p_k guided by mode, renormalized: the sum mixture max(0, Σ_k w_k p_k), or the
+        product Π_k p_k^w_k, which is 0 at a token any p_k gives 0.
 
         Args:
             logits: (B, V), one row per request
             groups_weights: (H, B) float, a group's weight w_k at each of its rows, 0 elsewhere, H groups
+            mode: str, "sum" or "product"
 
         Returns:
             (H, V) float
+
+        Raises:
+            ValueError: mode is neither "sum" nor "product"
         """
-        p_guided = (groups_weights @ logits.float().softmax(-1)).clamp(min=0)
-        return (p_guided / p_guided.sum(1, keepdim=True)).log()
+        if mode == "sum":
+            p_guided = (groups_weights @ logits.float().softmax(-1)).clamp(min=0)
+            return (p_guided / p_guided.sum(1, keepdim=True)).log()
+        elif mode == "product":
+            log_p = logits.float().log_softmax(-1)
+            impossible = (groups_weights != 0).float() @ log_p.isneginf().float() > 0
+            log_p_guided = groups_weights @ log_p.nan_to_num(neginf=0.0)
+            return log_p_guided.masked_fill(impossible, float("-inf")).log_softmax(-1)
+        else:
+            raise ValueError(f"unknown mode {mode!r}")
 
     def __call__(self, logits, custom_param_list):
         """
@@ -106,12 +119,17 @@ class GroupLogitProcessor(CustomLogitProcessor):
 
         group_indices = {group: g for g, group in enumerate(groups)}
         all_sampling_params = [custom_param_list[members[0]]["__req__"].sampling_params for members in groups.values()]
+        modes = [custom_param_list[members[0]]["mode"] for members in groups.values()]
         temperatures = torch.tensor([sampling_params.temperature for sampling_params in all_sampling_params], device=logits.device)
         # Every TP rank samples on its own, so this must be deterministic.
         rows_group = torch.tensor([group_indices[params["group"]] for params in custom_param_list], device=logits.device)
         groups_rows = torch.nn.functional.one_hot(rows_group).T.float()
         groups_weights = groups_rows * torch.tensor([params["weight"] for params in custom_param_list], device=logits.device)
-        log_p_guided = self.guided_log_probs(logits[rows], groups_weights) / temperatures[:, None]
+        log_p_guided = torch.empty(len(groups), logits.shape[1], device=logits.device)
+        for mode in dict.fromkeys(modes):
+            mode_groups = torch.tensor([g for g, group_mode in enumerate(modes) if group_mode == mode], device=logits.device)
+            log_p_guided[mode_groups] = self.guided_log_probs(logits[rows], groups_weights[mode_groups], mode)
+        log_p_guided = log_p_guided / temperatures[:, None]
         tokens = sample_tokens(log_p_guided.softmax(-1), all_sampling_params)
         logits[rows] = torch.full_like(logits[rows], float("-inf")).scatter_(1, tokens[rows_group, None].long(), 0)
         return logits

@@ -1,7 +1,7 @@
 """Generation with SGLang, tensor parallel over every visible GPU, from text prompts under the model's chat template.
 
 generate samples one response per prompt. group_generate samples one response per group of prompts, one request per
-prompt, through extend_sglang: each token is drawn from the group's guided probabilities over its requests and
+prompt, through extend_sglang: each token is drawn from the group's sum mixture or product over its requests and
 given to all of them, so they advance and stop together. Both sample under the model's SAMPLING_PARAMS of its mode,
 thinking or instruct. log_probs scores responses after prompts.
 
@@ -215,18 +215,19 @@ class Pipeline:
         log_P = [sum(logprob for logprob, _, _ in output["meta_info"]["input_token_logprobs"][1:]) for output in outputs]
         return torch.tensor(log_P, dtype=torch.float64).view(len(prompts), len(responses))
 
-    def group_generate(self, all_prompts, all_weights):
-        """Samples one response per group of prompts, each token from GroupLogitProcessor's sum mixture of the group's
-        prompts under the pipeline's sampling_params, each response of max_new_tokens at most.
+    def group_generate(self, all_prompts, all_weights, mode):
+        """Samples one response per group of prompts, each token from GroupLogitProcessor's sum mixture or product of
+        the group's prompts under the pipeline's sampling_params, each response of max_new_tokens at most.
 
         Over a group of G prompts, p_k is the model's next-token distribution under prompt k after its repetition and
-        presence penalties and before its temperature, and w_k is its weight. The mixture is max(0, Σ_k w_k p_k)
-        renormalized; the temperature, top-k, top-p and min-p apply to it as they do in generate, so a group of one
-        prompt of positive weight samples as generate does.
+        presence penalties and before its temperature, and w_k is its weight. The sum mixture is max(0, Σ_k w_k p_k)
+        renormalized, the product Π_k p_k^w_k renormalized; the temperature, top-k, top-p and min-p apply to it as they
+        do in generate, so a group of one prompt of weight 1 samples as generate does.
 
         Args:
             all_prompts: list (B) of list (G_b) of str, each group's prompts
             all_weights: list (B) of list (G_b) of float, each group's prompts' weights w_k
+            mode: str, "sum" or "product"
 
         Returns:
             list (B) of str, each response after strip_thinking
@@ -236,7 +237,7 @@ class Pipeline:
             prompt_tokens = self.apply_chat_template(prompts, enable_thinking=self.enable_thinking, reasoning_effort=self.reasoning_effort)
             group_starts.append(len(input_ids))
             input_ids += prompt_tokens
-            custom_params = {"group": uuid.uuid4().hex, "size": len(prompts)}
+            custom_params = {"group": uuid.uuid4().hex, "size": len(prompts), "mode": mode}
             sampling_params += [
                 {**self.sampling_params, "max_new_tokens": self.max_new_tokens, "custom_params": {**custom_params, "weight": weight}}
                 for weight in weights
