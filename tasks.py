@@ -1,11 +1,16 @@
+import ast
 import asyncio
 import concurrent.futures
+import csv
 import glob
+import gzip
 import hashlib
 import importlib
 import inspect
+import json
 import math
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -17,6 +22,8 @@ import shapely
 import torch
 import trimesh
 from baselines.problems.problem_utils import PROBLEMS_DIR, ProblemConfig
+from pymatgen.core import Composition, Structure
+from pymatgen.entries.computed_entries import ComputedStructureEntry
 from secret_tasks import Docking2RGP, Docking3EML, Docking3PBL
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -444,7 +451,7 @@ class ScsTask:
     """
 
     PROBLEM_NAME = None  # The problem's directory under PROBLEMS_DIR, e.g. "short/geometry/pack_circ26".
-    MAX_EXECUTION_TIME = 300.0
+    MAX_EXECUTION_TIME = 60.0
     CODE_BLOCK = re.compile(r"```(?:python)?\n?(.*?)```", re.DOTALL)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
@@ -525,12 +532,6 @@ class ScsTask:
             return list(executor.map(self.evaluate_one, map(self.extract_code, responses)))
 
 
-class CirclePacking(ScsTask):
-    """26 circles packed in the unit square for the largest sum of radii, validated up to np.isclose."""
-
-    PROBLEM_NAME = "short/geometry/pack_circ26"
-
-
 class KissingNumber(ScsTask):
     """The most points C in 11 dimensions, 0 ∉ C, whose smallest pairwise distance is at least their largest norm,
     a lower bound of the kissing number."""
@@ -543,6 +544,27 @@ class SumDifferenceSets(ScsTask):
     differences of sets constant C."""
 
     PROBLEM_NAME = "short/combinatorics/sumdiff_sets"
+
+
+class FirstAutocorrelationInequality(ScsTask):
+    """A nonnegative step function h of n equal-width steps on [-1/4, 1/4] for the smallest upper bound
+    2n max(h ∗ h) / (Σh)² of the first autocorrelation inequality's constant."""
+
+    PROBLEM_NAME = "short/analysis/first_autocorr"
+
+
+class SecondAutocorrelationInequality(ScsTask):
+    """A nonnegative step function f on [-1/4, 1/4] for the largest lower bound K = ‖f∗f‖₂² / (‖f∗f‖₁ ‖f∗f‖∞) of the
+    smallest constant C with ‖f∗f‖₂² ≤ C ‖f∗f‖₁ ‖f∗f‖∞, f∗f taken piecewise linear."""
+
+    PROBLEM_NAME = "short/analysis/sec_autocorr"
+
+
+class ErdosMinimumOverlap(ScsTask):
+    """A step function h of n heights in [0, 1] summing to n/2 for the smallest upper bound of Erdős' minimum overlap
+    constant, 2/n times the largest correlation of h with 1 - h."""
+
+    PROBLEM_NAME = "short/combinatorics/min_overlap"
 
 
 class Story:
@@ -652,16 +674,444 @@ class Story:
         return [next(rewards) if story else -math.inf for story in stories]
 
 
+class CrystalStructurePrediction:
+    """The ground state of COMPOUND, which a subclass sets, a crystal structure prediction (CSP) task of MatLLMSearch
+    (Gan et al., 2025), scored as its CSP mode scores a structure.
+
+    The prompts are MatLLMSearch's CSP prompt without references, for the first generation of sequential conditioned
+    sampling (SCS), and IN_CONTEXT_PROMPT_TEMPLATE with references and their rewards for its later generations. There
+    is no seed structure. [ours] A response proposes one structure, in POSCAR within a code block instead of
+    MatLLMSearch's JSON of several, and the prompt names the metric.
+
+    A response's structure is its last code block parsed by pymatgen as POSCAR. It is valid when MatLLMSearch's
+    StructureGenerator keeps it, with at least one atom, a volume below 30 Å³ per atom and a 3D periodic lattice, and
+    when its composition is exactly COMPOUND, as MatLLMSearch's matches_composition requires. [ours] MatLLMSearch also
+    keeps structures of other elements in COMPOUND's unit-cell pattern; this task does not.
+
+    A valid structure is relaxed as MatLLMSearch's StabilityCalculator relaxes it: CHGNet 0.3.0 with graph cutoffs of
+    6 Å for atoms and 3 Å for bonds, FIRE with the cell relaxed to forces of 0.1 eV/Å in at most 500 steps. Its
+    decomposition energy E_d is the CHGNet energy of the relaxed structure above PHASE_DIAGRAM_PATH, the Materials
+    Project's patched phase diagram of 2023-02-07, in eV/atom, negative below the hull. The reward is -E_d. [ours] Each
+    relaxation runs on CPU in its own process of RELAX_PYTHON, the pixi environment matllmsearch's, killed after
+    RELAX_TIMEOUT seconds, concurrency at a time.
+    """
+
+    COMPOUND = None  # The unit cell's composition, e.g. "KZnF3".
+    PROMPT_TEMPLATE = inspect.cleandoc("""
+        You are an expert computational materials scientist specializing in crystal structure prediction. Your task is to predict the ground state crystal structure of {compound}.
+
+        Propose a physically realistic polymorph that might represent the ground state (lowest energy) structure for {compound}. Consider different space groups, coordination environments, and bonding motifs that would minimize the total energy.
+
+        Key considerations for the structure:
+        1. Ensure proper atomic coordination based on chemical principles
+        2. Maintain reasonable bond lengths and angles
+        3. Avoid isolated atoms, overlapping atoms, or unrealistic coordination environments
+        4. Consider common structure types observed in similar compounds
+        5. Apply knowledge of electronegativity and ionic radius to predict reasonable structures
+
+        The structure is relaxed with CHGNet before scoring. The metric is the decomposition energy E_d, the energy above the Materials Project convex hull in eV/atom; lower is better.
+
+        Write the structure in POSCAR format, its unit cell holding exactly {compound}, within a ``` block.
+    """)
+    IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
+        {instruction}
+        Here are some example solutions from previous attempts, please improve on them:
+
+        {item}
+
+        Please now provide your new, better solution.
+    """)
+    IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
+        # Solution {index}:
+        ```
+        {poscar}
+        ```
+        This solution, solution {index}, got a decomposition energy E_d of {metric} eV/atom.
+    """)
+    CODE_BLOCK = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+    PHASE_DIAGRAM_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "packages/MatLLMSearch/data/2023-02-07-ppd-mp.pkl.gz")
+    # CHGNet's nvidia-ml-py3 overwrites the pynvml module SGLang needs, so CHGNet lives in its own environment.
+    RELAX_PYTHON = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pixi/envs/matllmsearch/bin/python")
+    RELAX_TIMEOUT = 600.0
+    RELAX_SCRIPT = inspect.cleandoc("""
+        import json
+        import sys
+
+        def relax(structure_json):
+            import torch
+            from chgnet.graph import CrystalGraphConverter
+            from chgnet.model import CHGNet, StructOptimizer
+            from pymatgen.core import Structure
+            torch.set_num_threads(1)
+            chgnet = CHGNet.load(use_device="cpu", verbose=False)
+            chgnet.graph_converter = CrystalGraphConverter(atom_graph_cutoff=6, bond_graph_cutoff=3, algorithm="fast", on_isolated_atoms="warn")
+            structure = StructOptimizer(model=chgnet, use_device="cpu").relax(Structure.from_str(structure_json, fmt="json"), verbose=False)["final_structure"]
+            return {"structure": structure.as_dict(), "energy": float(chgnet.predict_structure(structure)["e"]) * structure.num_sites}
+
+        try:
+            from monty.json import MontyEncoder
+            print(json.dumps(relax(sys.stdin.read()), cls=MontyEncoder))
+        except Exception as exception:
+            print(json.dumps({"error": repr(exception)}))
+    """)
+
+    def __init__(self, concurrency: int):
+        """Loads PHASE_DIAGRAM_PATH.
+
+        Args:
+            concurrency: int, structures relaxed at once, each in its own process
+        """
+        self.concurrency = concurrency
+        self.composition = Composition(self.COMPOUND)
+        with gzip.open(self.PHASE_DIAGRAM_PATH, "rb") as f:
+            self.phase_diagram = pickle.load(f)
+
+    def prompt(self) -> str:
+        """PROMPT_TEMPLATE for COMPOUND, the prompt of SCS's first generation."""
+        return self.PROMPT_TEMPLATE.format(compound=self.COMPOUND)
+
+    def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+        """Every response's structure as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
+        with its E_d, numbered from 1 in the given order, for SCS's later generations.
+
+        Args:
+            responses: list (G) of str, G ≥ 1, each holding a valid structure
+            rewards: list (G) of float, each response's evaluate, finite
+
+        Returns:
+            str
+        """
+        in_contexts = []
+        for i, (reward, response) in enumerate(zip(rewards, responses), 1):
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, poscar=self.extract_poscar(response)))
+        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
+
+    def extract_poscar(self, response: str) -> str | None:
+        """The response's last code block without its opening line's tag, stripped; None without one."""
+        codes = self.CODE_BLOCK.findall(response)
+        return (codes[-1].strip() or None) if codes else None
+
+    def parse_structure(self, response: str) -> Structure | None:
+        """The response's structure when it is valid, else None."""
+        poscar = self.extract_poscar(response)
+        if not poscar:
+            return None
+        try:
+            structure = Structure.from_str(poscar, fmt="poscar")
+            valid = structure.num_sites > 0 and 0 < structure.volume < 30 * structure.num_sites and structure.is_3d_periodic
+        except Exception:
+            return None
+        return structure if valid and structure.composition == self.composition else None
+
+    def evaluate(self, responses: list[str]) -> list[float]:
+        """Evaluates the responses with evaluate_one_async, concurrency at a time, blocking until all are done.
+
+        Args:
+            responses: list (N) of str
+
+        Returns:
+            list (N) of float, each response's -E_d in eV/atom, higher is better; -inf where it is invalid or fails
+        """
+        semaphore = asyncio.Semaphore(self.concurrency)
+
+        async def evaluate_async():
+            return await asyncio.gather(*(self.evaluate_one_async(response, semaphore) for response in responses))
+
+        return asyncio.run(evaluate_async())
+
+    async def evaluate_one_async(self, response: str, semaphore: asyncio.Semaphore) -> float:
+        """Relaxes the response's structure with RELAX_SCRIPT in a new process of RELAX_PYTHON, without the caller's
+        LD_LIBRARY_PATH and PYTHONPATH, and returns its -E_d.
+
+        Args:
+            response: str, its last code block a POSCAR
+            semaphore: asyncio.Semaphore, held during the relaxation
+
+        Returns:
+            -E_d in eV/atom; -inf for an invalid structure, a nonfinite E_d or when any step raises, with exceptions
+            printed to stderr.
+        """
+        structure = self.parse_structure(response)
+        if structure is None:
+            return -math.inf
+        env = {**{k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "PYTHONPATH")}, "OMP_NUM_THREADS": "1"}
+        async with semaphore:
+            try:
+                stdout = await asyncio.wait_for(subprocess_run(
+                    [self.RELAX_PYTHON, "-c", self.RELAX_SCRIPT], input=structure.to_json().encode(), stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+                ), self.RELAX_TIMEOUT)
+                relaxed = json.loads(stdout.decode().splitlines()[-1])
+                if "error" in relaxed:
+                    raise RuntimeError(relaxed["error"])
+                entry = ComputedStructureEntry(Structure.from_dict(relaxed["structure"]), relaxed["energy"])
+                Ed = float(self.phase_diagram.get_e_above_hull(entry, allow_negative=True))
+            except Exception as exception:
+                print(f"{type(self).__name__}.evaluate_one_async failed: {exception!r}", file=sys.stderr)
+                return -math.inf
+        return -Ed if math.isfinite(Ed) else -math.inf
+
+
+class CspKZnF3(CrystalStructurePrediction):
+    """The ground state of KZnF3, 5 atoms per unit cell."""
+
+    COMPOUND = "KZnF3"
+
+
+class CspBi2F8(CrystalStructurePrediction):
+    """The ground state of Bi2F8, 10 atoms per unit cell."""
+
+    COMPOUND = "Bi2F8"
+
+
+class CspAg6O2(CrystalStructurePrediction):
+    """The ground state of Ag6O2, 8 atoms per unit cell."""
+
+    COMPOUND = "Ag6O2"
+
+
+class AnalogueCircuit:
+    """A sized opamp for task TASK_ID of AnalogCoder-Pro's (Lai et al., 2026) benchmark, which a subclass sets, scored
+    by the benchmark's sizing objective.
+
+    The prompts are AnalogCoder-Pro's own for its optimization tasks, prompt_template_optimize.md filled with the
+    task's row of problem_set.tsv, alone for the first generation of sequential conditioned sampling (SCS), followed by
+    solutions from previous attempts for its later generations. [ours] The prompt also names the sources the objective
+    reads and the metric, and there is no system prompt.
+
+    A response's circuit is its last code block as AnalogCoder-Pro's run.py extracts it: blank lines dropped, PySpice's
+    imports added when missing, cut after the line calling circuit.simulator(). It runs in its own process of
+    EVALUATE_PYTHON, the pixi environment analogcoder's, with mosfet_model/model.py importable, killed after TIMEOUT
+    seconds, concurrency at a time. It is valid when it has Vinp
+    and Vinn sources and passes problem_check/Opamp.py, run.py's function check, both inputs biased at the voltage
+    circuit_optimizer_helper.find_dc_operating_point picks: every MOSFET conducts at least 10 µA and the differential
+    gain exceeds the common-mode gain. The reward is then circuit_optimizer_helper.evaluate_circuit's objective for
+    TARGET, the one run.py would size the circuit for, at the response's own sizing and that bias: the DC gain in dB,
+    the GBW in MHz with a 10 pF load, or the FoM, GBW in MHz × 100 pF / power in mW with a 100 pF load, GBW and FoM
+    multiplied by 1e-9 when the DC gain is below 1. [ours] There is no Bayesian sizing, and run.py's operating-region
+    warnings are not checked.
+
+    Attributes:
+        concurrency: int, circuits simulated at once
+        target: str, "gain", "gbw" or "fom", read from the task's description as run.py's optimize_code reads it
+        instruction: str, the prompt of SCS's first generation
+    """
+
+    TASK_ID = None  # An Id of problem_set.tsv, e.g. 54.
+    ANALOG_CODER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "packages/AnalogCoderPro")
+    TIMEOUT = 120.0
+    METRICS = {  # (name, unit, description) of each target
+        "gain": ("voltage gain", "dB", "the DC voltage gain in dB from the differential input to Vout"),
+        "gbw": ("GBW", "MHz", "the gain-bandwidth product (GBW) in MHz, with a 10 pF load capacitor at Vout"),
+        "fom": ("FoM", "MHz·pF/mW", "the figure of merit FoM = GBW (MHz) × load (pF) / power (mW), with a 100 pF load capacitor at Vout"),
+    }
+    REQUIREMENTS_TEMPLATE = inspect.cleandoc("""
+        Name the supply source Vdd and the input sources Vinp and Vinn, e.g. circuit.V('dd', 'Vdd', circuit.gnd, 1.2) and circuit.V('inp', 'Vinp', circuit.gnd, 0.6).
+        The metric is {description}; higher is better.
+    """)
+    IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
+        {instruction}
+        Here are some example solutions from previous attempts, please improve on them:
+
+        {item}
+
+        Please now provide your new, better solution.
+    """)
+    IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
+        # Solution {index}:
+        ```python
+        {code}
+        ```
+        This solution, solution {index}, got a {metric_name} of {metric} {unit}.
+    """)
+    CODE_BLOCK = re.compile(r"```.*?\n(.*?)```", re.DOTALL)
+    EVALUATE_PYTHON = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pixi/envs/analogcoder/bin/python")
+    EVALUATE_SCRIPT = inspect.cleandoc("""
+        import json
+        import sys
+
+        def evaluate(code_path, target, analog_coder_dir):
+            sys.path[:0] = [f"{analog_coder_dir}/mosfet_model", f"{analog_coder_dir}/optimize"]
+            import circuit_optimizer_helper as helper
+
+            def build_circuit():
+                namespace = {}
+                exec(open(code_path).read(), namespace)
+                return namespace["circuit"]
+
+            circuit = build_circuit()
+            v_name = helper._find_input_source(circuit)
+            assert v_name is not None and "Vinn" in circuit.element_names, "no Vinp and Vinn sources"
+            vin = helper.find_dc_operating_point(circuit.simulator(), v_name, circuit)
+
+            circuit = build_circuit()
+            for element in circuit.elements:  # run.py's check_function applies a common-mode 1 nV AC input.
+                if element.name.startswith("V") and any(str(pin.node).lower() in ("vinp", "vinn") for pin in element.pins):
+                    element.dc_value = f"dc {vin} ac 1n"
+            namespace = {"circuit": circuit, "simulator": circuit.simulator()}
+            exec("from PySpice.Unit import *", namespace)
+            try:
+                exec(open(f"{analog_coder_dir}/problem_check/Opamp.py").read(), namespace)
+            except SystemExit as exit:
+                assert exit.code == 0, "function check failed"
+
+            reward, info = helper.evaluate_circuit(helper.set_circuit_bias(build_circuit(), v_name, vin), target)
+            assert info and info["gain"] is not None, "evaluation failed"
+            return reward
+
+        try:
+            print(json.dumps({"reward": evaluate(*sys.argv[1:])}))
+        except Exception as exception:
+            print(json.dumps({"error": repr(exception)}))
+    """)
+
+    def __init__(self, concurrency: int):
+        """Reads the task's row of problem_set.tsv into the prompt and target.
+
+        Args:
+            concurrency: int, circuits simulated at once
+        """
+        self.concurrency = concurrency
+        with open(f"{self.ANALOG_CODER_DIR}/problem_set.tsv") as f:
+            row = next(row for row in csv.DictReader(f, delimiter="\t") if int(row["Id"]) == self.TASK_ID)
+        task = row["Circuit"].lower()
+        self.target = "gain" if "voltage gain" in task else "fom" if "gbw/power" in task else "gbw" if "gbw" in task else "fom"
+        with open(f"{self.ANALOG_CODER_DIR}/prompt_template_optimize.md") as f:
+            instruction = f.read().replace("[TASK]", row["Circuit"]).replace("[INPUT]", row["Input"].strip()).replace("[OUTPUT]", row["Output"].strip())
+        question, answer, after = instruction.rpartition("## Answer")
+        requirements = self.REQUIREMENTS_TEMPLATE.format(description=self.METRICS[self.target][2])
+        self.instruction = f"{question.rstrip()}\n\n{requirements}\n\n\n{answer}{after}"
+
+    def prompt(self) -> str:
+        """The instruction alone, the prompt of SCS's first generation."""
+        return self.instruction
+
+    def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+        """Every response's code as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
+        with its reward in TARGET's unit, numbered from 1 in the given order, for SCS's later generations.
+
+        Args:
+            responses: list (G) of str, G ≥ 1, each holding code
+            rewards: list (G) of float, each response's evaluate, finite
+
+        Returns:
+            str
+        """
+        metric_name, unit, _ = self.METRICS[self.target]
+        in_contexts = []
+        for i, (reward, response) in enumerate(zip(rewards, responses), 1):
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=reward, unit=unit, code=self.extract_code(response)))
+        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
+
+    def extract_code(self, response: str) -> str | None:
+        """The response's circuit code as run.py's extract_code takes it, from its last code block or from the whole
+        response when that is Python defining something; None otherwise."""
+        codes = self.CODE_BLOCK.findall(response)
+        if codes:
+            code = codes[-1]
+        else:
+            try:
+                module = ast.parse(response.strip())
+            except SyntaxError:
+                return None
+            if not any(isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.FunctionDef, ast.ClassDef)) for node in module.body):
+                return None
+            code = response.strip()
+        code = "\n".join(line for line in code.split("\n") if line.strip())
+        for line in ["from PySpice.Spice.Netlist import Circuit", "from PySpice.Unit import *"]:
+            if line not in code:
+                code = f"{line}\n{code}"
+        lines = code.split("\n")
+        end = next((i + 1 for i, line in enumerate(lines) if "circuit.simulator()" in line), len(lines))
+        return "\n".join(lines[:end])
+
+    def evaluate(self, responses: list[str]) -> list[float]:
+        """Evaluates the responses with evaluate_one_async, concurrency at a time, blocking until all are done.
+
+        Args:
+            responses: list (N) of str
+
+        Returns:
+            list (N) of float, each response's TARGET objective, higher is better; -inf where it is invalid or fails
+        """
+        semaphore = asyncio.Semaphore(self.concurrency)
+
+        async def evaluate_async():
+            return await asyncio.gather(*(self.evaluate_one_async(response, semaphore) for response in responses))
+
+        return asyncio.run(evaluate_async())
+
+    async def evaluate_one_async(self, response: str, semaphore: asyncio.Semaphore) -> float:
+        """Simulates the response's circuit with EVALUATE_SCRIPT in a new process of EVALUATE_PYTHON, without the
+        caller's LD_LIBRARY_PATH and PYTHONPATH, and returns its TARGET objective.
+
+        Args:
+            response: str
+            semaphore: asyncio.Semaphore, held during the simulation
+
+        Returns:
+            The objective; -inf without code, for an invalid circuit, a nonfinite objective or when any step raises,
+            with exceptions printed to stderr.
+        """
+        code = self.extract_code(response)
+        if not code:
+            return -math.inf
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "PYTHONPATH")}
+        async with semaphore:
+            with tempfile.TemporaryDirectory() as home:
+                try:
+                    with open(f"{home}/circuit.py", "w") as f:
+                        f.write(code)
+                    stdout = await asyncio.wait_for(subprocess_run(
+                        [self.EVALUATE_PYTHON, "-c", self.EVALUATE_SCRIPT, f"{home}/circuit.py", self.target, self.ANALOG_CODER_DIR],
+                        cwd=home, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+                    ), self.TIMEOUT)
+                    result = json.loads(stdout.decode().splitlines()[-1])
+                    if "error" in result:
+                        raise RuntimeError(result["error"])
+                    reward = float(result["reward"])
+                except Exception as exception:
+                    print(f"{type(self).__name__}.evaluate_one_async failed: {exception!r}", file=sys.stderr)
+                    return -math.inf
+        return reward if math.isfinite(reward) else -math.inf
+
+
+class AnalogueCircuit54(AnalogueCircuit):
+    """Task 54: a multi-stage opamp of the highest DC voltage gain."""
+
+    TASK_ID = 54
+
+
+class AnalogueCircuit58(AnalogueCircuit):
+    """Task 58: a multi-stage opamp of the highest gain-bandwidth product."""
+
+    TASK_ID = 58
+
+
+class AnalogueCircuit62(AnalogueCircuit):
+    """Task 62: a multi-stage opamp of the highest GBW per power."""
+
+    TASK_ID = 62
+
+
 TASKS_CLS = {
     "openfoam": OpenFOAM,
     "fluidx3d": FluidX3D,
-    "circle-packing": CirclePacking,
     "kissing-number": KissingNumber,
     "sum-difference-sets": SumDifferenceSets,
+    "first-autocorrelation-inequality": FirstAutocorrelationInequality,
+    "second-autocorrelation-inequality": SecondAutocorrelationInequality,
+    "erdos-minimum-overlap": ErdosMinimumOverlap,
     "story": Story,
     "docking-3pbl": Docking3PBL,
     "docking-2rgp": Docking2RGP,
     "docking-3eml": Docking3EML,
+    "csp-kznf3": CspKZnF3,
+    "csp-bi2f8": CspBi2F8,
+    "csp-ag6o2": CspAg6O2,
+    "analogue-circuit-54": AnalogueCircuit54,
+    "analogue-circuit-58": AnalogueCircuit58,
+    "analogue-circuit-62": AnalogueCircuit62,
 }
 
 def get_reward_fn(task_name: str, concurrency: int):
