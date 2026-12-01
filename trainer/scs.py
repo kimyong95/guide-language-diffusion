@@ -75,7 +75,7 @@ class Trainer(BaseTrainer):
 
             objective_evaluations = (l + 1) * K
             self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards)
-            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses)
+            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses, prompts=prompts)
 
         wandb.finish()
 

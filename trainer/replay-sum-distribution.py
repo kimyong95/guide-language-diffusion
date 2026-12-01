@@ -3,10 +3,10 @@ config.model.name inside SGLang, no training.
 
 The base distribution starts as the task's prompt. Each of config.L steps samples config.M responses from it and
 evaluates each once. The best batch is the batch of the highest max reward so far, kept with the base distribution
-p_base that sampled it and a CombinationIter of its config.E-combinations, which a later batch replaces only by a higher
-max reward. Each step takes the best batch's next config.N combinations, each making one candidate distribution p_i,
+p_base that sampled it, which a later batch replaces only by a higher max reward. Each step takes the best batch's next
+config.N config.E-combinations by Batch.next_combination, each making one candidate distribution p_i,
 prompts_with_rewards of them. On the same dataset for every candidate distribution, the best batch's finite responses
-x_j whose story is in none of the combinations taken from it so far and whose p_base(x_j) is positive, with rewards r_j
+x_j in none of the combinations taken from it so far and whose p_base(x_j) is positive, with rewards r_j
 normalized to zero mean and unit variance over the dataset, guide.md's sum of distributions estimates each candidate
 distribution's expected reward R_i by importance sampling under the best batch's p_base, by config.p_ratio_normalize:
     raw: R_i = mean_j p_i(x_j) / p_base(x_j) r_j
@@ -36,7 +36,7 @@ from ml_collections import config_flags
 from scipy.special import logsumexp, softmax
 
 from trainer.base import BaseTrainer
-from trainer.mixins import CombinationIter
+from trainer.mixins import Batch
 
 FLAGS = flags.FLAGS
 RAW_SAMPLING_PARAMS = {"temperature": 1.0, "top_p": 1.0, "top_k": -1, "min_p": 0.0, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
@@ -104,27 +104,26 @@ class Trainer(BaseTrainer):
         config.N config.E-combinations, and replacing the base distribution by their sum mixture of weights w*."""
         task, L, M, N, E = self.task, self.config.L, self.config.M, self.config.N, self.config.E
         base_distributions, w = [task.prompt()], np.ones(1)
-        best_max_reward = None
+        best_batch = None
 
         for l in range(L):
             responses = self.pipeline.group_generate([base_distributions] * M, [w.tolist()] * M, "sum")
             rewards = np.array(task.evaluate(responses), dtype=np.float64)
 
-            if best_max_reward is None or rewards.max() > best_max_reward:
-                best_max_reward = rewards.max()
-                best_base_distributions, best_w, best_responses, best_rewards = base_distributions, w, responses, rewards
-                combination_iter, excluded_stories = CombinationIter(rewards, E), set()
+            if best_batch is None or rewards.max() > best_batch.rewards.max():
+                best_batch, excluded_responses = Batch((base_distributions, w), responses, rewards, E), set()
 
-            all_in_context_indices = combination_iter.take(N)
-            excluded_stories |= {best_responses[j].strip() for indices in all_in_context_indices for j in indices}
-            dataset_indices = [j for j in np.flatnonzero(np.isfinite(best_rewards)) if best_responses[j].strip() not in excluded_stories]
+            all_in_context = [best_batch.next_combination() for _ in range(N)]
+            excluded_responses |= {response.strip() for responses, _ in all_in_context for response in responses}
+            dataset_indices = [j for j in np.flatnonzero(np.isfinite(best_batch.rewards)) if best_batch.responses[j].strip() not in excluded_responses]
             if dataset_indices:
-                candidate_distributions = [task.prompts_with_rewards([best_responses[j] for j in indices], [best_rewards[j] for j in indices]) for indices in all_in_context_indices]
-                log_p = self.pipeline.log_probs(candidate_distributions + best_base_distributions, [best_responses[j] for j in dataset_indices]).numpy()
+                candidate_distributions = [task.prompts_with_rewards(responses, rewards) for responses, rewards in all_in_context]
+                best_base_distributions, best_w = best_batch.prompt
+                log_p = self.pipeline.log_probs(candidate_distributions + best_base_distributions, [best_batch.responses[j] for j in dataset_indices]).numpy()
                 log_p_base, sign = logsumexp(log_p[N:], axis=0, b=best_w[:, None], return_sign=True)
                 positive = sign > 0
                 if positive.any():
-                    dataset_rewards = best_rewards[dataset_indices][positive]
+                    dataset_rewards = best_batch.rewards[dataset_indices][positive]
                     dataset_rewards = (dataset_rewards - dataset_rewards.mean()) / (dataset_rewards.std() or 1.0)
                     R = self.expected_rewards(log_p[:N, positive], log_p_base[positive], dataset_rewards, self.config.p_ratio_normalize)
                     base_distributions, w = candidate_distributions, self.fit_weights(R)
@@ -132,7 +131,7 @@ class Trainer(BaseTrainer):
             objective_evaluations = (l + 1) * M
             rewards = torch.tensor(rewards, dtype=torch.float64)
             self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards)
-            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses)
+            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses, prompts=[None] * M)
 
         wandb.finish()
 

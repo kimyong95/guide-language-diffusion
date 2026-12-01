@@ -25,7 +25,7 @@ class BaseTrainer:
         self.set_seed() # after setup_pipeline to prevent random port crash across same-seed runs
         self.log_code()
         self.response_table = wandb.Table(
-            columns=["objective-evaluations", "idx", "reward", "response"],
+            columns=["idx", "prompt", "response", "reward", "objective-evaluations"],
             log_mode="INCREMENTAL",
         )
         self.log_best_so_far_rewards = -math.inf
@@ -52,7 +52,7 @@ class BaseTrainer:
         subprocess.run(["nvidia-cuda-mps-control", "-d"], check=True)
 
         def stop_mps():
-            subprocess.run(["nvidia-cuda-mps-control"], input=b"quit\n")
+            subprocess.run(["nvidia-cuda-mps-control"], input=b"quit -t 10\n", timeout=60)
             shutil.rmtree(pipe_directory, ignore_errors=True)
             shutil.rmtree(log_directory, ignore_errors=True)
 
@@ -99,17 +99,18 @@ class BaseTrainer:
         }
         wandb.log(log_dict)
 
-    def log_responses(self, objective_evaluations, rewards, responses, extra={}):
-        """Logs each response with its reward to the incremental "responses" table.
+    def log_responses(self, objective_evaluations, rewards, responses, prompts, extra={}):
+        """Logs each response with its reward and the prompt that generated it to the incremental "responses" table.
 
         Args:
             objective_evaluations: int
             rewards: (N) float64
             responses: list (N) of str
+            prompts: list (N) of str, the prompt that generated each response; None where no single prompt did
             extra: dict, further entries of the same wandb.log
         """
-        for idx, (response, reward) in enumerate(zip(responses, rewards)):
-            self.response_table.add_data(objective_evaluations, idx, reward.item(), response)
+        for idx, (response, reward, prompt) in enumerate(zip(responses, rewards, prompts)):
+            self.response_table.add_data(idx, prompt, response, reward.item(), objective_evaluations)
         log_dict = {
             "objective-evaluations": objective_evaluations,
             "responses": self.response_table,

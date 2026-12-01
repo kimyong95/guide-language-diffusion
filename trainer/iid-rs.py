@@ -33,7 +33,7 @@ class Trainer(BaseTrainer):
 
         for m in range(M):
             self.log_rewards(objective_evaluations=m + 1, rewards=rewards[m:m + 1])
-        self.log_responses(objective_evaluations=M, rewards=rewards, responses=responses)
+        self.log_responses(objective_evaluations=M, rewards=rewards, responses=responses, prompts=[task.prompt()] * M)
 
         wandb.finish()
 

@@ -1,6 +1,8 @@
 import itertools
 import random
 
+import numpy as np
+
 import torch
 from torch.utils.data import DataLoader, Dataset
 
@@ -92,37 +94,38 @@ class LoraMixin:
         self.optimizer = self.accelerator.prepare(self.optimizer)
 
 
-class CombinationIter:
-    """The E-combinations of a batch's samples, handed out best first, each once.
+class Batch:
+    """Samples kept with the prompt that sampled them, and their E-combinations, best first.
 
     The samples are ranked by reward, highest first, ties in the batch's order, non-finite rewards included. Every
     combination of the k highest-ranked samples comes before any with the (k+1)-th, so a sample joins the combinations
     only once all combinations of the better ones are handed out.
 
     Attributes:
-        E: int, samples per combination
-        ranked: list (M) of int, the samples' indices in rank order
+        prompt: the prompt that sampled the responses, as its trainer holds it
+        responses: list (M) of str
+        rewards: (M,) float, each response's reward
+        combination_iter: iterator of tuple of E int, each combination's sample indices in rank order
     """
 
-    def __init__(self, rewards, E: int):
+    def __init__(self, prompt, responses: list[str], rewards: np.ndarray, E: int):
         """
         Args:
-            rewards: (M,) float, each sample's reward
+            prompt: the prompt that sampled the responses, as its trainer holds it
+            responses: list (M) of str
+            rewards: (M,) float, each response's reward
             E: int, samples per combination
         """
-        self.E = E
-        self.ranked = sorted(range(len(rewards)), key=lambda j: -rewards[j])
-        self.combinations = (
-            head + (self.ranked[k],) for k in range(E - 1, len(self.ranked)) for head in itertools.combinations(self.ranked[:k], E - 1)
-        )
+        self.prompt, self.responses, self.rewards = prompt, responses, rewards
+        ranked = sorted(range(len(rewards)), key=lambda j: -rewards[j])
+        self.combination_iter = (head + (ranked[k],) for k in range(E - 1, len(ranked)) for head in itertools.combinations(ranked[:k], E - 1))
 
-    def take(self, N: int) -> list[tuple[int, ...]]:
-        """The next N combinations, fewer when fewer remain.
-
-        Args:
-            N: int, combinations to hand out
+    def next_combination(self) -> tuple[list[str], list[float]]:
+        """The samples' next E-combination, each handed out once.
 
         Returns:
-            list of tuple of E int, each combination's sample indices in rank order
+            list (E) of str, the combination's responses in rank order
+            list (E) of float, their rewards
         """
-        return list(itertools.islice(self.combinations, N))
+        indices = next(self.combination_iter)
+        return [self.responses[j] for j in indices], [float(self.rewards[j]) for j in indices]
