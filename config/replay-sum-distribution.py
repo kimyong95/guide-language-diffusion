@@ -11,9 +11,9 @@ def get_config():
 
     config.L = 100  # number of steps
     config.M = 100  # number of new samples per step
-    config.N = 5    # number of candidate distributions per step, the best batch's next N combinations
-    config.E = 3    # number of in-context examples per candidate distribution, one E-combination of the best batch each
-    config.p_ratio_normalize = "snis"
+    config.K = 5    # number of single prompts in an explore step's sum mixture, and of steps before the first explore step
+    config.N = 5    # number of candidate prompts per exploit step, the candidate batch's next N combinations
+    config.E = 3    # number of in-context examples per prompt, one E-combination of a batch each
 
     config.model = ml_collections.ConfigDict()
     config.model.name = "qwen3.5-4b"

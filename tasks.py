@@ -1278,12 +1278,13 @@ class SymbolicRegression:
         return None
 
     def build_program(self, code: str) -> str | None:
-        """Splices the candidate's equation body into template; None when invalid or calling an ancestor."""
+        """Splices the candidate's equation body into template; None when empty or calling an ancestor.
+
+        Raises:
+            Exception: the code or the spliced program fails to parse, or defines the function more than once
+        """
         dedented = textwrap.dedent(code)
-        try:
-            tree = ast.parse(dedented)
-        except SyntaxError:
-            return None
+        tree = ast.parse(dedented)
         version_pattern = re.compile(rf"^{re.escape(self.function_to_evolve)}(?:_v(\d+))?$")
         matches = [
             (node, match.group(1))
@@ -1297,11 +1298,8 @@ class SymbolicRegression:
         else:
             body = code if code.startswith((" ", "\t")) else textwrap.indent(code, "    ")
             version_generated = 1
-        try:
-            new_function, program = llmsr_evaluator._sample_to_program(body, version_generated, self.template, self.function_to_evolve)
-            if not new_function.body.strip() or llmsr_evaluator._calls_ancestor(program, self.function_to_evolve):
-                return None
-        except SyntaxError:  # The spliced program can fail to tokenize, e.g. on inconsistent indentation.
+        new_function, program = llmsr_evaluator._sample_to_program(body, version_generated, self.template, self.function_to_evolve)
+        if not new_function.body.strip() or llmsr_evaluator._calls_ancestor(program, self.function_to_evolve):
             return None
         return program
 
@@ -1334,7 +1332,11 @@ class SymbolicRegression:
         code = self.extract_code(response)
         if not code:
             return -math.inf
-        program = self.build_program(code)
+        try:
+            program = self.build_program(code)
+        except Exception as exception:
+            print(f"{type(self).__name__}.build_program failed: {exception!r}", file=sys.stderr)
+            return -math.inf
         if program is None:
             return -math.inf
         env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}

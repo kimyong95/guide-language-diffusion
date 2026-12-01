@@ -95,29 +95,35 @@ class LoraMixin:
 
 
 class Batch:
-    """Samples kept with the prompt that sampled them, and their E-combinations, best first.
+    """Samples kept with the in-context responses of the prompt that sampled them, and their E-combinations, best first.
 
-    The samples are ranked by reward, highest first, ties in the batch's order, non-finite rewards included. Every
-    combination of the k highest-ranked samples comes before any with the (k+1)-th, so a sample joins the combinations
-    only once all combinations of the better ones are handed out.
+    The samples are ranked by reward, highest first, ties in the batch's order, non-finite rewards included, and only
+    the highest-ranked of samples of the same stripped response joins the combinations, so no combination holds a
+    response twice. Every combination of the k highest-ranked samples comes before any with the (k+1)-th, so a sample
+    joins the combinations only once all combinations of the better ones are handed out. responses and rewards keep
+    every sample, duplicates included.
 
     Attributes:
-        prompt: the prompt that sampled the responses, as its trainer holds it
+        in_contexts: the in-context responses of the prompt that sampled the responses, as its trainer holds them
         responses: list (M) of str
         rewards: (M,) float, each response's reward
-        combination_iter: iterator of tuple of E int, each combination's sample indices in rank order
+        combination_iter: iterator of tuple of E int, each combination's sample indices in rank order, of distinct
+            responses
     """
 
-    def __init__(self, prompt, responses: list[str], rewards: np.ndarray, E: int):
+    def __init__(self, in_contexts, responses: list[str], rewards: np.ndarray, E: int):
         """
         Args:
-            prompt: the prompt that sampled the responses, as its trainer holds it
+            in_contexts: the in-context responses of the prompt that sampled the responses, as its trainer holds them
             responses: list (M) of str
             rewards: (M,) float, each response's reward
             E: int, samples per combination
         """
-        self.prompt, self.responses, self.rewards = prompt, responses, rewards
-        ranked = sorted(range(len(rewards)), key=lambda j: -rewards[j])
+        self.in_contexts, self.responses, self.rewards = in_contexts, responses, rewards
+        ranked = {}
+        for j in sorted(range(len(rewards)), key=lambda j: -rewards[j]):
+            ranked.setdefault(responses[j].strip(), j)
+        ranked = list(ranked.values())
         self.combination_iter = (head + (ranked[k],) for k in range(E - 1, len(ranked)) for head in itertools.combinations(ranked[:k], E - 1))
 
     def next_combination(self) -> tuple[list[str], list[float]]:

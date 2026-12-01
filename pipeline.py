@@ -130,8 +130,7 @@ class Pipeline:
             cuda_graph_max_bs_decode=256,
             disable_custom_all_reduce=os.environ.get("NCCL_P2P_DISABLE") == "1",
             enable_memory_saver=True,
-            mem_fraction_static=0.7,
-            **kwargs,
+            **{"mem_fraction_static": 0.7, **kwargs},
         )
         self.engine.release_memory_occupation([GPU_MEMORY_TYPE_KV_CACHE])
         self.tokenizer = self.engine.tokenizer_manager.tokenizer

@@ -1,19 +1,21 @@
 """Searches config.task.name's responses toward a higher reward by moving a single in-context prompt with
 config.model.name inside SGLang, no mixture and no training.
 
-A batch is config.M responses sampled from a prompt, deduplicated by dedup against the prompt's in-context responses,
-each remaining response evaluated once. The base prompt starts as the task's prompt, without in-context responses, and
-the first step's batch as its batch. Each of the config.L - 1 later steps takes the step's batch's next config.N
-config.E-combinations by Batch.next_combination, each making one candidate prompt of p_i, prompts_with_rewards of them.
-On the same dataset for every candidate prompt, the step's batch's finite responses x_j in none of the step's
-combinations, with rewards r_j normalized to zero mean and unit variance over the dataset, guide.md's importance sampling
-estimates each candidate prompt's expected reward R_i with exact sequence likelihoods under p_i and p_base, of the
-prompt that sampled the step's batch, by config.p_ratio_normalize:
+A prompt is held as its in-context responses and their rewards, in_contexts, and built from them only where it is used,
+by prompt: the task's prompt without in-context responses, prompts_with_rewards of them otherwise. A batch is config.M
+responses sampled from the prompt of its in_contexts, each evaluated once. The base in_contexts start empty, and the
+first step's batch is its batch. Each of the config.L - 1 later steps takes the step's batch's next config.N
+config.E-combinations by Batch.next_combination as the candidate in_contexts, each of one candidate prompt of p_i. By
+config.base_mode, the base batch is the step's batch ("current") or the previous step's batch ("previous"), p_base the
+prompt that sampled it. On the same dataset for every candidate, the base batch's finite responses x_j in none of the
+candidate in_contexts, with rewards r_j normalized to zero mean and unit variance over the dataset, guide.md's
+importance sampling estimates each candidate's expected reward R_i with exact sequence likelihoods under p_i and
+p_base, by config.p_ratio_normalize:
     raw: R_i = mean_j p_i(x_j) / p_base(x_j) r_j
     snis: R_i = Σ_j φ_ij r_j, φ_ij = (p_i(x_j) / p_base(x_j)) / Σ_k p_i(x_k) / p_base(x_k)
     truncated: R_i = Σ_j φ̃_ij r_j, φ̃_ij = min(φ_ij, 1/√M) / Σ_k min(φ_ik, 1/√M), M the dataset's size (Ionides 2008)
-The candidate prompt of the highest R_i becomes the base prompt, its combination's responses the base in-context
-responses, and the step samples its batch.
+The candidate in_contexts of the highest R_i become the base in_contexts, and the step samples its batch. In
+"previous" mode the first step, without a previous batch, takes the first candidate in_contexts.
 
 Responses are sampled under RAW_SAMPLING_PARAMS: temperature 1, without top-k, top-p, min-p or penalties, so that
 p_base(x_j) is the exact likelihood of sampling x_j.
@@ -79,70 +81,76 @@ class Trainer(BaseTrainer):
         else:
             raise ValueError(f"unknown p_ratio_normalize {p_ratio_normalize!r}")
 
-    @staticmethod
-    def dedup(parents: list[str], children: list[str]) -> list[str]:
-        """The children without duplicates among them, each kept at its first, and without those equal to a parent,
-        compared stripped.
+    def prompt(self, in_contexts: tuple[list[str], list[float]]) -> str:
+        """The prompt of in_contexts: the task's prompt without in-context responses, prompts_with_rewards of them
+        otherwise.
 
         Args:
-            parents: list of str, the in-context responses of the prompt that sampled the children
-            children: list of str, the responses it sampled
+            in_contexts: list (E) of str, the in-context responses, and list (E) of float, their rewards
 
         Returns:
-            list of str, the subset of children, in their order
+            str
         """
-        seen = {parent.strip() for parent in parents}
-        unique_children = []
-        for child in children:
-            if child.strip() not in seen:
-                seen.add(child.strip())
-                unique_children.append(child)
-        return unique_children
+        responses, rewards = in_contexts
+        return self.task.prompts_with_rewards(responses, rewards) if responses else self.task.prompt()
 
     def run(self):
-        """Samples a batch from the task's prompt, then runs config.L - 1 steps of estimating on the step's batch the
-        expected reward of the candidate prompts of its next config.N config.E-combinations, replacing the base prompt
-        by the candidate prompt of the highest, and sampling from it the next batch."""
-        task, L, N = self.task, self.config.L, self.config.N
-        base_prompt, base_in_contexts = task.prompt(), []
-        batch = self.sample_batch(base_prompt, base_in_contexts, objective_evaluations=0)
+        """Samples a batch from the task's prompt, then runs config.L - 1 steps of estimating on the base batch of
+        config.base_mode the expected reward of the candidate in_contexts of the step's batch's next config.N
+        config.E-combinations, replacing the base in_contexts by the candidate in_contexts of the highest, and sampling
+        from them the next batch.
+
+        Raises:
+            ValueError: config.base_mode is neither "current" nor "previous"
+        """
+        L, N, base_mode = self.config.L, self.config.N, self.config.base_mode
+        base_in_contexts = ([], [])
+        batch, previous_batch = self.sample_batch(base_in_contexts, objective_evaluations=0), None
         objective_evaluations = len(batch.responses)
 
         for _ in range(L - 1):
-            all_in_context = [batch.next_combination() for _ in range(N)]
-            excluded_responses = {response.strip() for responses, _ in all_in_context for response in responses}
-            dataset_indices = [j for j in np.flatnonzero(np.isfinite(batch.rewards)) if batch.responses[j].strip() not in excluded_responses]
-            if dataset_indices:
-                candidate_prompts = [task.prompts_with_rewards(responses, rewards) for responses, rewards in all_in_context]
-                log_p = self.pipeline.log_probs(candidate_prompts + [batch.prompt], [batch.responses[j] for j in dataset_indices]).numpy()
-                dataset_rewards = batch.rewards[dataset_indices]
-                dataset_rewards = (dataset_rewards - dataset_rewards.mean()) / (dataset_rewards.std() or 1.0)
-                i = int(np.argmax(self.expected_rewards(log_p[:-1], log_p[-1], dataset_rewards, self.config.p_ratio_normalize)))
-                base_prompt, base_in_contexts = candidate_prompts[i], all_in_context[i][0]
+            candidate_in_contexts = [batch.next_combination() for _ in range(N)]
+            if base_mode == "current":
+                base_batch = batch
+            elif base_mode == "previous":
+                base_batch = previous_batch
+            else:
+                raise ValueError(f"unknown base_mode {base_mode!r}")
 
-            batch = self.sample_batch(base_prompt, base_in_contexts, objective_evaluations)
+            if base_batch is None:
+                base_in_contexts = candidate_in_contexts[0]
+            else:
+                excluded_responses = {response.strip() for responses, _ in candidate_in_contexts for response in responses}
+                dataset_indices = [j for j in np.flatnonzero(np.isfinite(base_batch.rewards)) if base_batch.responses[j].strip() not in excluded_responses]
+                if dataset_indices:
+                    log_p = self.pipeline.log_probs([self.prompt(in_contexts) for in_contexts in candidate_in_contexts + [base_batch.in_contexts]], [base_batch.responses[j] for j in dataset_indices]).numpy()
+                    dataset_rewards = base_batch.rewards[dataset_indices]
+                    dataset_rewards = (dataset_rewards - dataset_rewards.mean()) / (dataset_rewards.std() or 1.0)
+                    i = int(np.argmax(self.expected_rewards(log_p[:-1], log_p[-1], dataset_rewards, self.config.p_ratio_normalize)))
+                    base_in_contexts = candidate_in_contexts[i]
+
+            previous_batch, batch = batch, self.sample_batch(base_in_contexts, objective_evaluations)
             objective_evaluations += len(batch.responses)
 
         wandb.finish()
 
-    def sample_batch(self, prompt: str, in_contexts: list[str], objective_evaluations: int) -> Batch:
-        """Samples config.M responses from the prompt, dedups them against its in-context responses, evaluates each
-        remaining once and logs them to wandb.
+    def sample_batch(self, in_contexts: tuple[list[str], list[float]], objective_evaluations: int) -> Batch:
+        """Samples config.M responses from the prompt of in_contexts, evaluates each once and logs them to wandb.
 
         Args:
-            prompt: str
-            in_contexts: list of str, the prompt's in-context responses
+            in_contexts: list (E) of str, the in-context responses, and list (E) of float, their rewards
             objective_evaluations: int, the run's evaluations before this batch
 
         Returns:
-            Batch of the prompt, its deduplicated responses and their rewards
+            Batch of the in_contexts, the responses and their rewards
         """
-        responses = self.dedup(in_contexts, self.pipeline.generate([prompt] * self.config.M))
+        prompt = self.prompt(in_contexts)
+        responses = self.pipeline.generate([prompt] * self.config.M)
         rewards = np.array(self.task.evaluate(responses), dtype=np.float64)
         objective_evaluations += len(responses)
         self.log_rewards(objective_evaluations=objective_evaluations, rewards=torch.tensor(rewards, dtype=torch.float64))
         self.log_responses(objective_evaluations=objective_evaluations, rewards=torch.tensor(rewards, dtype=torch.float64), responses=responses, prompts=[prompt] * len(responses))
-        return Batch(prompt, responses, rewards, self.config.E)
+        return Batch(in_contexts, responses, rewards, self.config.E)
 
 
 if __name__ == "__main__":

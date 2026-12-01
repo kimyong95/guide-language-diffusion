@@ -1,27 +1,24 @@
-"""Searches config.task.name's responses toward a higher reward by moving a sum mixture of in-context distributions with
-config.model.name inside SGLang, no training.
+"""Searches config.task.name's responses toward a higher reward with config.model.name inside SGLang, alternating exploit
+steps that select one in-context prompt and explore steps that sample a sum mixture of recent prompts, no training.
 
-The base distribution starts as the task's prompt. Each of config.L steps samples config.M responses from it and
-evaluates each once. The best batch is the batch of the highest max reward so far, kept with the base distribution
-p_base that sampled it, which a later batch replaces only by a higher max reward. Each step takes the best batch's next
-config.N config.E-combinations by Batch.next_combination, each making one candidate distribution p_i,
-prompts_with_rewards of them. On the same dataset for every candidate distribution, the best batch's finite responses
-x_j in none of the combinations taken from it so far and whose p_base(x_j) is positive, with rewards r_j
-normalized to zero mean and unit variance over the dataset, guide.md's sum of distributions estimates each candidate
-distribution's expected reward R_i by importance sampling under the best batch's p_base, by config.p_ratio_normalize:
-    raw: R_i = mean_j p_i(x_j) / p_base(x_j) r_j
-    snis: R_i = Σ_j φ_ij r_j, φ_ij = (p_i(x_j) / p_base(x_j)) / Σ_k p_i(x_k) / p_base(x_k)
-    truncated: R_i = Σ_j φ̃_ij r_j, φ̃_ij = min(φ_ij, 1/√M) / Σ_k min(φ_ik, 1/√M), M the dataset's size (Ionides 2008)
-and fits the weights of their sum mixture π(x; w) = Σ_i w_i p_i(x), maximizing Σ_i w_i R_i subject to Σ_i w_i² ≤ N and
-Σ_i w_i = 1:
-    w*_i = 1/N + √(1 - 1/N²) (R_i - R̄) / σ_R
-At the end of the step π(x; w*) becomes the base distribution.
+A prompt is held as its in-context responses and their rewards, in_contexts, and built from them only where it is used,
+by prompt: the task's prompt without in-context responses, prompts_with_rewards of them otherwise. A batch is config.M
+responses sampled from the prompts of all_in_contexts with weights w, by the pipeline's group_generate, each token from
+max(0, Σ_k w_k p_k(y_t | y_<t)) renormalized, under RAW_SAMPLING_PARAMS: temperature 1, without top-k, top-p, min-p or
+penalties; each response is evaluated once, and R_l is batch l's max reward. A single prompt is one in_contexts of
+weight 1.
 
-The base distribution is the sum mixture π(x; w) of its distributions p_k, so p_base(x_j) = Σ_k w_k p_k(x_j). It is
-sampled by the pipeline's group_generate, each token from max(0, Σ_k w_k p_k(y_t | y_<t)) renormalized, under RAW_SAMPLING_PARAMS:
-temperature 1, without top-k, top-p, min-p or penalties, as log_probs scores.
+Batch 0 is sampled from the task's prompt. Each later batch l is sampled from:
+    l < config.K: the single prompt of batch l - 1's first config.E-combination by Batch.next_combination.
+    explore, l - config.K even: the sum mixture of the prompts of the last config.K single-prompt batches, of
+        guide.md's weights w*_i = 1/K + √(1 - 1/K²) (R_i - R̄) / σ_R.
+    exploit, l - config.K odd: batch l - 1, of the explore sum mixture, makes config.N candidate prompts p_i of its
+        next config.N config.E-combinations, and batch l - 2, of a single prompt p_base, is the dataset: its finite
+        responses x_j in none of the candidates' in_contexts, with rewards r_j normalized to zero mean and unit
+        variance. guide.md's importance sampling selects the single prompt of the highest R_i = Σ_j φ_ij r_j, φ_ij the
+        snis ratio under p_base. Without a dataset it takes the first candidate.
 
-Every step logs every reward and response to wandb, -inf and "" included.
+Every step logs every reward and response to wandb, -inf and "" included, with its prompt when it is a single prompt.
 
 Usage: CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. python trainer/replay-sum-distribution.py --config config/replay-sum-distribution.py
 """
@@ -50,94 +47,106 @@ class Trainer(BaseTrainer):
         self.pipeline.sampling_params = RAW_SAMPLING_PARAMS
 
     @staticmethod
-    def expected_rewards(log_p: np.ndarray, log_p_base: np.ndarray, rewards: np.ndarray, p_ratio_normalize: str) -> np.ndarray:
-        """guide.md's importance sampling estimate R_i of each distribution i's expected reward, by p_ratio_normalize:
-            raw: R_i = mean_j p_i(x_j) / p_base(x_j) r_j
-            snis: R_i = Σ_j φ_ij r_j, φ_ij = (p_i(x_j) / p_base(x_j)) / Σ_k p_i(x_k) / p_base(x_k)
-            truncated: R_i = Σ_j φ̃_ij r_j, φ̃_ij = min(φ_ij, 1/√M) / Σ_k min(φ_ik, 1/√M) (Ionides 2008)
-
-        Args:
-            log_p: (N, M) float, log p_i(x_j)
-            log_p_base: (M,) float, log p_base(x_j)
-            rewards: (M,) float, r_j
-            p_ratio_normalize: str, "raw", "snis" or "truncated"
-
-        Returns:
-            (N,) float
-        """
-        log_ratio = log_p - log_p_base
-        M = log_ratio.shape[1]
-        if p_ratio_normalize == "raw":
-            log_R, sign = logsumexp(log_ratio, axis=1, b=rewards, return_sign=True)
-            return sign * np.exp(log_R) / M
-        elif p_ratio_normalize == "snis":
-            phi = softmax(log_ratio, axis=1)
-            return phi @ rewards
-        elif p_ratio_normalize == "truncated":
-            phi = softmax(log_ratio, axis=1)
-            phi = np.minimum(phi, 1 / np.sqrt(M))
-            phi = phi / phi.sum(axis=1, keepdims=True)
-            return phi @ rewards
-        else:
-            raise ValueError(f"unknown p_ratio_normalize {p_ratio_normalize!r}")
-
-    @staticmethod
     def fit_weights(R: np.ndarray) -> np.ndarray:
-        """guide.md's w* maximizing Σ_i w_i R_i subject to Σ_i w_i² ≤ N and Σ_i w_i = 1:
-        w*_i = 1/N + √(1 - 1/N²) (R_i - R̄) / σ_R, uniform when σ_R is 0.
+        """guide.md's w* of a sum mixture of K prompts maximizing Σ_i w_i R_i subject to Σ_i w_i² ≤ K and
+        Σ_i w_i = 1: w*_i = 1/K + √(1 - 1/K²) (R_i - R̄) / σ_R, uniform when σ_R is 0.
 
         Args:
-            R: (N,) float, R_i
+            R: (K,) float, R_i
 
         Returns:
-            (N,) float, w*
+            (K,) float, w*
         """
-        N = len(R)
+        K = len(R)
         sigma_R = R.std()
         if sigma_R == 0:
-            return np.full(N, 1 / N)
-        return 1 / N + np.sqrt(1 - 1 / N**2) * (R - R.mean()) / sigma_R
+            return np.full(K, 1 / K)
+        return 1 / K + np.sqrt(1 - 1 / K**2) * (R - R.mean()) / sigma_R
+
+    def prompt(self, in_contexts: tuple[list[str], list[float]]) -> str:
+        """The prompt of in_contexts: the task's prompt without in-context responses, prompts_with_rewards of them
+        otherwise.
+
+        Args:
+            in_contexts: list (E) of str, the in-context responses, and list (E) of float, their rewards
+
+        Returns:
+            str
+        """
+        responses, rewards = in_contexts
+        return self.task.prompts_with_rewards(responses, rewards) if responses else self.task.prompt()
 
     def run(self):
-        """Runs config.L steps of sampling config.M responses from the base distribution, evaluating them, keeping the
-        batch of the best max reward, estimating on it the expected reward of the candidate distributions of its next
-        config.N config.E-combinations, and replacing the base distribution by their sum mixture of weights w*."""
-        task, L, M, N, E = self.task, self.config.L, self.config.M, self.config.N, self.config.E
-        base_distributions, w = [task.prompt()], np.ones(1)
-        best_batch = None
+        """Samples batch 0 from the task's prompt, then config.L - 1 batches from the single prompt of the previous
+        batch's best combination while l < config.K, and then alternately from the explore sum mixture and the exploit
+        selection."""
+        L, K = self.config.L, self.config.K
+        batches = [self.sample_batch([([], [])], np.ones(1), objective_evaluations=0)]
+        objective_evaluations = len(batches[0].responses)
 
-        for l in range(L):
-            responses = self.pipeline.group_generate([base_distributions] * M, [w.tolist()] * M, "sum")
-            rewards = np.array(task.evaluate(responses), dtype=np.float64)
+        for l in range(1, L):
+            if l < K:
+                all_in_contexts, w = [batches[-1].next_combination()], np.ones(1)
+            elif (l - K) % 2 == 0:
+                single_batches = [batch for batch in batches if len(batch.in_contexts[0]) == 1][-K:]
+                R = np.array([batch.rewards.max() for batch in single_batches])
+                all_in_contexts, w = [batch.in_contexts[0][0] for batch in single_batches], self.fit_weights(R)
+            else:
+                all_in_contexts, w = [self.select(candidate_batch=batches[-1], dataset_batch=batches[-2])], np.ones(1)
 
-            if best_batch is None or rewards.max() > best_batch.rewards.max():
-                best_batch, excluded_responses = Batch((base_distributions, w), responses, rewards, E), set()
-
-            all_in_context = [best_batch.next_combination() for _ in range(N)]
-            excluded_responses |= {response.strip() for responses, _ in all_in_context for response in responses}
-            dataset_indices = [j for j in np.flatnonzero(np.isfinite(best_batch.rewards)) if best_batch.responses[j].strip() not in excluded_responses]
-            if dataset_indices:
-                candidate_distributions = [task.prompts_with_rewards(responses, rewards) for responses, rewards in all_in_context]
-                best_base_distributions, best_w = best_batch.prompt
-                log_p = self.pipeline.log_probs(candidate_distributions + best_base_distributions, [best_batch.responses[j] for j in dataset_indices]).numpy()
-                log_p_base, sign = logsumexp(log_p[N:], axis=0, b=best_w[:, None], return_sign=True)
-                positive = sign > 0
-                if positive.any():
-                    dataset_rewards = best_batch.rewards[dataset_indices][positive]
-                    dataset_rewards = (dataset_rewards - dataset_rewards.mean()) / (dataset_rewards.std() or 1.0)
-                    R = self.expected_rewards(log_p[:N, positive], log_p_base[positive], dataset_rewards, self.config.p_ratio_normalize)
-                    base_distributions, w = candidate_distributions, self.fit_weights(R)
-
-            objective_evaluations = (l + 1) * M
-            rewards = torch.tensor(rewards, dtype=torch.float64)
-            self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards)
-            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses, prompts=[None] * M)
+            batches.append(self.sample_batch(all_in_contexts, w, objective_evaluations))
+            objective_evaluations += len(batches[-1].responses)
 
         wandb.finish()
 
+    def select(self, candidate_batch: Batch, dataset_batch: Batch) -> tuple[list[str], list[float]]:
+        """guide.md's importance sampling selection among candidate_batch's next config.N config.E-combinations, on
+        dataset_batch's finite responses in none of them under its p_base.
+
+        Args:
+            candidate_batch: Batch, whose combinations make the candidate prompts
+            dataset_batch: Batch, of p_base and the dataset
+
+        Returns:
+            the in_contexts of the candidate of the highest R_i; the first candidate's without a dataset
+        """
+        N = self.config.N
+        candidate_in_contexts = [candidate_batch.next_combination() for _ in range(N)]
+        excluded_responses = {response.strip() for responses, _ in candidate_in_contexts for response in responses}
+        dataset_indices = [j for j in np.flatnonzero(np.isfinite(dataset_batch.rewards)) if dataset_batch.responses[j].strip() not in excluded_responses]
+        if not dataset_indices:
+            return candidate_in_contexts[0]
+        all_in_contexts, w = dataset_batch.in_contexts
+        log_p = self.pipeline.log_probs([self.prompt(in_contexts) for in_contexts in candidate_in_contexts + all_in_contexts], [dataset_batch.responses[j] for j in dataset_indices]).numpy()
+        log_p_base = logsumexp(log_p[N:], axis=0, b=w[:, None])
+        dataset_rewards = dataset_batch.rewards[dataset_indices]
+        dataset_rewards = (dataset_rewards - dataset_rewards.mean()) / (dataset_rewards.std() or 1.0)
+        R = softmax(log_p[:N] - log_p_base, axis=1) @ dataset_rewards
+        return candidate_in_contexts[int(np.argmax(R))]
+
+    def sample_batch(self, all_in_contexts: list[tuple[list[str], list[float]]], w: np.ndarray, objective_evaluations: int) -> Batch:
+        """Samples config.M responses from the sum mixture of the prompts of all_in_contexts with weights w, evaluates
+        each once and logs them to wandb.
+
+        Args:
+            all_in_contexts: list (G) of in_contexts
+            w: (G,) float, their weights
+            objective_evaluations: int, the run's evaluations before this batch
+
+        Returns:
+            Batch of in_contexts (all_in_contexts, w), the responses and their rewards
+        """
+        prompts = [self.prompt(in_contexts) for in_contexts in all_in_contexts]
+        responses = self.pipeline.group_generate([prompts] * self.config.M, [w.tolist()] * self.config.M, "sum")
+        rewards = np.array(self.task.evaluate(responses), dtype=np.float64)
+        objective_evaluations += len(responses)
+        self.log_rewards(objective_evaluations=objective_evaluations, rewards=torch.tensor(rewards, dtype=torch.float64))
+        self.log_responses(objective_evaluations=objective_evaluations, rewards=torch.tensor(rewards, dtype=torch.float64), responses=responses, prompts=[prompts[0] if len(prompts) == 1 else None] * len(responses))
+        return Batch((all_in_contexts, w), responses, rewards, self.config.E)
+
 
 if __name__ == "__main__":
-    config_flags.DEFINE_config_file("config", "config/replay-sum-distribution.py", "Sum mixture of in-context distributions configuration.")
+    config_flags.DEFINE_config_file("config", "config/replay-sum-distribution.py", "Sum mixture of in-context prompts configuration.")
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)
     trainer.run()
