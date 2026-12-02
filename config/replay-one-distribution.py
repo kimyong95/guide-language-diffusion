@@ -14,7 +14,6 @@ def get_config():
     config.N = 5    # number of candidate prompts per step, the step's batch's next N combinations
     config.E = 3    # number of in-context examples per candidate prompt, one E-combination of the step's batch each
     config.p_ratio_normalize = "snis"
-    config.base_mode = "current"  # "current": the step's batch as p_base and dataset; "previous": the previous step's batch
 
     config.model = ml_collections.ConfigDict()
     config.model.name = "qwen3.5-4b"

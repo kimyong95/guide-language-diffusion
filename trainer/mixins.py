@@ -95,13 +95,15 @@ class LoraMixin:
 
 
 class Batch:
-    """Samples kept with the in-context responses of the prompt that sampled them, and their E-combinations, best first.
+    """Samples kept with the in-context responses of the prompt that sampled them, and their E-combinations and
+    E-sequences, best first.
 
     The samples are ranked by reward, highest first, ties in the batch's order, non-finite rewards included, and only
-    the highest-ranked of samples of the same stripped response joins the combinations, so no combination holds a
-    response twice. Every combination of the k highest-ranked samples comes before any with the (k+1)-th, so a sample
-    joins the combinations only once all combinations of the better ones are handed out. responses and rewards keep
-    every sample, duplicates included.
+    the highest-ranked of samples of the same stripped response joins the combinations and sequences, so neither holds
+    a response twice. Every combination of the k highest-ranked samples comes before any with the (k+1)-th, so a sample
+    joins the combinations only once all combinations of the better ones are handed out. The sequences are the ranked
+    samples taken E at a time, each sample in one sequence. responses and rewards keep every sample, duplicates
+    included.
 
     Attributes:
         in_contexts: the in-context responses of the prompt that sampled the responses, as its trainer holds them
@@ -109,6 +111,7 @@ class Batch:
         rewards: (M,) float, each response's reward
         combination_iter: iterator of tuple of E int, each combination's sample indices in rank order, of distinct
             responses
+        sequence_iter: iterator of tuple of E int, each sequence's sample indices in rank order, of distinct responses
     """
 
     def __init__(self, in_contexts, responses: list[str], rewards: np.ndarray, E: int):
@@ -117,7 +120,7 @@ class Batch:
             in_contexts: the in-context responses of the prompt that sampled the responses, as its trainer holds them
             responses: list (M) of str
             rewards: (M,) float, each response's reward
-            E: int, samples per combination
+            E: int, samples per combination and per sequence
         """
         self.in_contexts, self.responses, self.rewards = in_contexts, responses, rewards
         ranked = {}
@@ -125,6 +128,7 @@ class Batch:
             ranked.setdefault(responses[j].strip(), j)
         ranked = list(ranked.values())
         self.combination_iter = (head + (ranked[k],) for k in range(E - 1, len(ranked)) for head in itertools.combinations(ranked[:k], E - 1))
+        self.sequence_iter = (tuple(ranked[k:k + E]) for k in range(0, len(ranked) - E + 1, E))
 
     def next_combination(self) -> tuple[list[str], list[float]]:
         """The samples' next E-combination, each handed out once.
@@ -134,4 +138,14 @@ class Batch:
             list (E) of float, their rewards
         """
         indices = next(self.combination_iter)
+        return [self.responses[j] for j in indices], [float(self.rewards[j]) for j in indices]
+
+    def next_sequence(self) -> tuple[list[str], list[float]]:
+        """The samples' next E-sequence, each handed out once.
+
+        Returns:
+            list (E) of str, the sequence's responses in rank order
+            list (E) of float, their rewards
+        """
+        indices = next(self.sequence_iter)
         return [self.responses[j] for j in indices], [float(self.rewards[j]) for j in indices]
