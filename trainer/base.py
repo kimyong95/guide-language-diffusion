@@ -1,9 +1,8 @@
-import atexit
 import ctypes
 import math
 import os
 import random
-import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -42,7 +41,8 @@ class BaseTrainer:
 
         The daemon is started with the caller's CUDA_VISIBLE_DEVICES and serves only those GPUs, which its clients
         number from 0, so CUDA_VISIBLE_DEVICES is then renumbered 0, ..., n - 1 for its n GPUs, or left unset. CUDA
-        must not be initialized yet, as it reads CUDA_VISIBLE_DEVICES once per process. The daemon quits at exit.
+        must not be initialized yet, as it reads CUDA_VISIBLE_DEVICES once per process. The daemon quits within seconds of
+        this process's exit, however it exits.
         """
 
         assert ctypes.CDLL("libcuda.so.1").cuDeviceGetCount(ctypes.byref(ctypes.c_int())) == 3, "CUDA is already initialized; import SGLang only after setup_mps"  # 3 is CUDA_ERROR_NOT_INITIALIZED, returned until cuInit.
@@ -50,13 +50,9 @@ class BaseTrainer:
         log_directory = tempfile.mkdtemp(prefix="mps-log-", dir="/tmp")
         os.environ.update(CUDA_MPS_PIPE_DIRECTORY=pipe_directory, CUDA_MPS_LOG_DIRECTORY=log_directory)
         subprocess.run(["nvidia-cuda-mps-control", "-d"], check=True)
-
-        def stop_mps():
-            subprocess.run(["nvidia-cuda-mps-control"], input=b"quit -t 10\n", timeout=60)
-            shutil.rmtree(pipe_directory, ignore_errors=True)
-            shutil.rmtree(log_directory, ignore_errors=True)
-
-        atexit.register(stop_mps)
+        # A watchdog in its own session, as atexit misses SIGTERM, SIGKILL and SGLang's SIGQUIT of its parent.
+        stop_mps = f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 3; done; echo 'quit -t 10' | nvidia-cuda-mps-control; rm -rf {shlex.quote(pipe_directory)} {shlex.quote(log_directory)}"
+        subprocess.Popen(["bash", "-c", stop_mps], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(torch.cuda.device_count()))
 
     def setup_wandb(self):

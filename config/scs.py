@@ -10,9 +10,8 @@ def get_config():
     config.task.concurrency = 64
 
     config.L = 100  # number of steps
-    config.K = 100  # number of new samples per step
+    config.M = 100  # number of new samples per step
     config.E = 3    # number of in-context examples
-    config.selection_policy = "random"  # "random", "best" or "best+random"
 
     config.model = ml_collections.ConfigDict()
     config.model.name = "qwen-next-instruct"
