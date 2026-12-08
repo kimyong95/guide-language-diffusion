@@ -2,9 +2,9 @@
 2026) with config.model.name inside SGLang, no training.
 
 The dataset is the responses of finite reward of the latest step that has any, with their rewards, empty at first.
-Every one of config.L steps samples config.M responses under the pipeline's sampling parameters, all M in one generate
-call, and evaluates each once: each to the task's prompt while the dataset is empty, otherwise to its prompts_with_rewards of up
-to config.E in-context examples drawn from the dataset at random without replacement, as the paper does. A step without
+Every one of config.L steps samples config.M responses under RAW_SAMPLING_PARAMS: temperature 1, without top-k, top-p,
+min-p or penalties, all M in one generate call, and evaluates each once: each to the task's prompt while the dataset is
+empty, otherwise to its prompts_with_rewards of up to config.E in-context examples drawn from the dataset at random without replacement, as the paper does. A step without
 a response of finite reward keeps the dataset, so the next step selects from it again, as the paper retries such a
 generation.
 
@@ -25,9 +25,15 @@ from ml_collections import config_flags
 from trainer.base import BaseTrainer
 
 FLAGS = flags.FLAGS
+RAW_SAMPLING_PARAMS = {"temperature": 1.0, "top_p": 1.0, "top_k": -1, "min_p": 0.0, "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
 
 
 class Trainer(BaseTrainer):
+
+    def setup_pipeline(self, **kwargs):
+        """BaseTrainer's pipeline, sampling under RAW_SAMPLING_PARAMS."""
+        super().setup_pipeline(**kwargs)
+        self.pipeline.sampling_params = RAW_SAMPLING_PARAMS
 
     def select_in_contexts(self, dataset: list) -> list:
         """The dataset's in-context examples: config.E of them drawn at random without replacement.
