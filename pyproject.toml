@@ -30,7 +30,6 @@ dependencies = [
     "rdkit",
     "meeko",
     "gemmi",
-    "vina>=1.2.4",
 
     # Crystal
     "pymatgen",
@@ -41,13 +40,18 @@ dependencies = [
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
-platforms = [{ platform = "linux-64", glibc = "2.34" }]
+platforms = [
+    { name = "x86", subdir = "linux-64", glibc = "2.34" },
+    { name = "arm", subdir = "linux-aarch64", glibc = "2.34" },
+]
 
 [tool.pixi.dependencies]
 cuda-toolkit = "13.3.*"
 cuda-compat = "13.3.*"
 gcc = "<14"
 gxx = "<14"
+vina = "==1.2.7"  # from conda-forge: PyPI has no linux-aarch64 wheel (its source build needs Boost)
+numpy = "<2.4"  # else conda picks numpy 2.4+, which sglang (via mistral-common) forbids
 
 [tool.pixi.pypi-dependencies]
 torch = { version = "==2.14.*", index = "https://download.pytorch.org/whl/cu132" }
@@ -62,6 +66,9 @@ torchaudio = { version = "==2.11.0.dev20261126", index = "https://download.pytor
 LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 PYTHONPATH = "$PIXI_WORKSPACE_ROOT:$PIXI_WORKSPACE_ROOT/packages/code_evo_simple_baselines:$PIXI_WORKSPACE_ROOT/packages/LLM-SR"
 SSL_CERT_FILE = "$CONDA_PREFIX/ssl/cacert.pem"
+
+[tool.pixi.target.linux-aarch64.activation.env]
+LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat:$CONDA_PREFIX/targets/sbsa-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 ################# MatLLMSearch #################
 
@@ -87,6 +94,10 @@ tqdm = "*"
 LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 ################ AnalogCoder-Pro ################
+
+# ngspice 38 has no arm build
+[tool.pixi.feature.analogcoder]
+platforms = ["x86"]
 
 [tool.pixi.feature.analogcoder.dependencies]
 python = "3.10.*"
