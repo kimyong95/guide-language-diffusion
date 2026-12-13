@@ -101,6 +101,22 @@ scipy = ">=1.10"
 pandas = ">=2.0"
 openai = ">=1.16.1"
 
+#################### LLM-SR ####################
+
+[tool.pixi.feature.llmsr.dependencies]
+python = "3.12.*"
+
+[tool.pixi.feature.llmsr.pypi-dependencies]
+torch = { version = "*", index = "https://download.pytorch.org/whl/cpu" }
+numpy = "*"
+scipy = "*"
+pandas = "*"
+numba = "*"
+requests = "*"
+absl-py = "*"
+tensorboard = "*"
+
 [tool.pixi.environments]
 matllmsearch = { features = ["matllmsearch"], no-default-feature = true }
 analogcoder = { features = ["analogcoder"], no-default-feature = true }
+llmsr = { features = ["llmsr"], no-default-feature = true }
