@@ -214,7 +214,7 @@ class Pipeline:
         log_P = [sum(logprob for logprob, _, _ in output["meta_info"]["input_token_logprobs"][1:]) for output in outputs]
         return torch.tensor(log_P, dtype=torch.float64).view(len(prompts), len(responses))
 
-    def group_generate(self, all_prompts, all_weights, mode):
+    def group_generate(self, all_prompts, all_weights, mode, all_sampling_params=None):
         """Samples one response per group of prompts, each token from GroupLogitProcessor's sum mixture or product of
         the group's prompts under the pipeline's sampling_params, each response of max_new_tokens at most.
 
@@ -227,18 +227,20 @@ class Pipeline:
             all_prompts: list (B) of list (G_b) of str, each group's prompts
             all_weights: list (B) of list (G_b) of float, each group's prompts' weights w_k
             mode: str, "sum" or "product"
+            all_sampling_params: list (B) of dict | None, optional per-group SGLang sampling parameters overriding
+                the pipeline's
 
         Returns:
             list (B) of str, each response after strip_thinking
         """
         input_ids, sampling_params, group_starts = [], [], []
-        for prompts, weights in zip(all_prompts, all_weights):
+        for prompts, weights, group_sampling_params in zip(all_prompts, all_weights, all_sampling_params or [None] * len(all_prompts)):
             prompt_tokens = self.apply_chat_template(prompts, enable_thinking=self.enable_thinking, reasoning_effort=self.reasoning_effort)
             group_starts.append(len(input_ids))
             input_ids += prompt_tokens
             custom_params = {"group": uuid.uuid4().hex, "size": len(prompts), "mode": mode}
             sampling_params += [
-                {**self.sampling_params, "max_new_tokens": self.max_new_tokens, "custom_params": {**custom_params, "weight": weight}}
+                {**self.sampling_params, **(group_sampling_params or {}), "max_new_tokens": self.max_new_tokens, "custom_params": {**custom_params, "weight": weight}}
                 for weight in weights
             ]
         with kv_cache(self.engine):
