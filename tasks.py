@@ -1288,8 +1288,6 @@ class AnalogueCircuit:
         # circuit.MOSFET(name, drain, gate, source, bulk, model='nmos_model', w=w, l=l)
         ```
         The output node is Vout. The inputs' DC voltage is then set for Vout near 0.6 V.
-        Use only MOSFETs given w and l alone, with 45 nm ≤ l ≤ 1 µm and 1 ≤ w/l ≤ 500 (summed over MOSFETs in parallel),
-        resistors, capacitors, and DC voltage sources of 0 to 1.2 V from a node to ground.
         The metric is {description}; higher is better.
     """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
