@@ -45,9 +45,12 @@ platforms = [
     { name = "arm", subdir = "linux-aarch64", glibc = "2.34" },
 ]
 
+[tool.pixi.workspace.conda-pypi-map]
+conda-forge = { mapping = { "cuda-nvcc" = "nvidia-cuda-nvcc" } }
+
 [tool.pixi.dependencies]
-cuda-toolkit = "13.3.*"
-cuda-compat = "13.3.*"
+cuda-toolkit = "13.2.*"
+cuda-compat = "13.2.*"
 gcc = "<14"
 gxx = "<14"
 vina = "==1.2.7"  # from conda-forge: PyPI has no linux-aarch64 wheel (its source build needs Boost)
@@ -76,8 +79,8 @@ LD_LIBRARY_PATH = "$CONDA_PREFIX/targets/sbsa-linux/lib${LD_LIBRARY_PATH:+:$LD_L
 
 [tool.pixi.feature.matllmsearch.dependencies]
 python = "3.12.*"
-cuda-compat = "13.3.*"
-cuda-compat-impl = "==610.43.02"  # the default environment's, as an MPS server and its clients share one libcuda
+cuda-compat = "13.2.*"
+cuda-compat-impl = "==595.71.05"  # the default environment's, as an MPS server and its clients share one libcuda
 
 [tool.pixi.feature.matllmsearch.pypi-dependencies]
 vllm = "*"
