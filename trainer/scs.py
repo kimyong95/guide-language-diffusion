@@ -4,7 +4,7 @@
 The dataset is the responses of finite reward of the latest step that has any, with their rewards, empty at first.
 Every one of config.L steps samples config.M responses under RAW_SAMPLING_PARAMS: temperature 1, without top-k, top-p,
 min-p or penalties, all M in one generate call, and evaluates each once: each to the task's prompt while the dataset is
-empty, otherwise to its prompts_with_rewards of up to config.E in-context examples drawn from the dataset at random without replacement, as the paper does. A step without
+empty, otherwise to its prompt_with_rewards of up to config.E in-context examples drawn from the dataset at random without replacement, as the paper does. A step without
 a response of finite reward keeps the dataset, so the next step selects from it again, as the paper retries such a
 generation.
 
@@ -56,7 +56,7 @@ class Trainer(BaseTrainer):
             for m in range(M):
                 if dataset:
                     in_contexts = self.select_in_contexts(dataset)
-                    prompts.append(task.prompts_with_rewards([response for response, _ in in_contexts], [reward for _, reward in in_contexts]))
+                    prompts.append(task.prompt_with_rewards([response for response, _ in in_contexts], [reward for _, reward in in_contexts]))
                 else:
                     prompts.append(task.prompt())
             responses = self.pipeline.generate(prompts)

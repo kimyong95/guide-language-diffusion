@@ -4,7 +4,7 @@ inside SGLang, no training, conditioning each step on the best responses of the 
 The dataset is the responses of finite reward of the latest step that has any, with their rewards, empty at first.
 Every one of config.L steps samples config.M responses under RAW_SAMPLING_PARAMS: temperature 1, without top-k, top-p,
 min-p or penalties, all M in one generate call, and evaluates each once: each to the task's prompt while the dataset is
-empty, otherwise to its prompts_with_rewards of the in-context examples of the config.E highest rewards among the
+empty, otherwise to its prompt_with_rewards of the in-context examples of the config.E highest rewards among the
 dataset's distinct responses, so every one of a step's config.M responses has the same prompt. A step without a
 response of finite reward keeps the dataset, so the next step selects from it again.
 
@@ -59,7 +59,7 @@ class Trainer(BaseTrainer):
             for m in range(M):
                 if dataset:
                     in_contexts = self.select_in_contexts(dataset)
-                    prompts.append(task.prompts_with_rewards([response for response, _ in in_contexts], [reward for _, reward in in_contexts]))
+                    prompts.append(task.prompt_with_rewards([response for response, _ in in_contexts], [reward for _, reward in in_contexts]))
                 else:
                     prompts.append(task.prompt())
             responses = self.pipeline.generate(prompts)

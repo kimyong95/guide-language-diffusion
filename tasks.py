@@ -133,7 +133,7 @@ class Aerodynamic:
         """Returns the instruction for the first generation."""
         return self.PROMPT_TEMPLATE.format(simulation=self.SIMULATION)
 
-    def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Returns the instruction with previous solutions and their drag coefficients.
 
         Args:
@@ -514,7 +514,7 @@ class ScsTask:
         """The instruction alone, the prompt of IID random sampling and of SCS's first generation."""
         return self.instruction
 
-    def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's code as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
         with its metric, reward_sign * reward, numbered from 1 in the given order, as the paper's
         ProblemWithArchive.generate_instruction writes them for SCS's later generations.
@@ -650,7 +650,7 @@ class Story:
         """PROMPT_TEMPLATE, the prompt of SCS's first generation."""
         return self.PROMPT_TEMPLATE
 
-    def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's story as a reference of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
         with its reward, numbered from 1 in the given order, for SCS's later generations.
 
@@ -778,7 +778,7 @@ class Docking:
         """PROMPT_TEMPLATE, the prompt of SCS's first generation."""
         return self.PROMPT_TEMPLATE.format(protein=self.PROTEIN)
 
-    def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's molecule as a reference of one IN_CONTEXT_PROMPT_TEMPLATE, each by
         IN_CONTEXT_ITEM_TEMPLATE with its Vina score, -reward, numbered from 1 in the given order,
         for SCS's later generations.
@@ -1044,7 +1044,7 @@ class CrystalStructurePrediction:
         """prompt_with_references of up to PARENT_SIZE seeds drawn at random, the prompt of SCS's first generation."""
         return self.prompt_with_references(random.sample(self.seeds, min(self.PARENT_SIZE, len(self.seeds))))
 
-    def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """following MatLLMSearch that does NOT include the reward (E_d) in the prompt
 
         Args:
@@ -1318,7 +1318,7 @@ class AnalogueCircuit:
         """The instruction alone, the prompt of SCS's first generation."""
         return self.instruction
 
-    def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's netlist as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
         with its reward in TARGET's unit, numbered from 1 in the given order, for SCS's later generations.
 
@@ -1499,7 +1499,7 @@ class SymbolicRegression:
         """The instruction alone, the prompt of SCS's first generation."""
         return self.instruction
 
-    def prompts_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's code as a solution of one IN_CONTEXT_PROMPT_TEMPLATE with its MSE.
 
         Args:
