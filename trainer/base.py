@@ -50,9 +50,10 @@ class BaseTrainer:
         log_directory = tempfile.mkdtemp(prefix="mps-log-", dir="/tmp")
         os.environ.update(CUDA_MPS_PIPE_DIRECTORY=pipe_directory, CUDA_MPS_LOG_DIRECTORY=log_directory)
         subprocess.run(["nvidia-cuda-mps-control", "-d"], check=True)
-        # A watchdog in its own session, as atexit misses SIGTERM, SIGKILL and SGLang's SIGQUIT of its parent.
+        # A watchdog, as atexit misses SIGTERM, SIGKILL and SGLang's SIGQUIT of its parent. setsid -f orphans it, so
+        # SGLang's kill_process_tree of this process's children misses it.
         stop_mps = f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 3; done; echo 'quit -t 10' | nvidia-cuda-mps-control; rm -rf {shlex.quote(pipe_directory)} {shlex.quote(log_directory)}"
-        subprocess.Popen(["bash", "-c", stop_mps], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        subprocess.run(["setsid", "-f", "bash", "-c", stop_mps], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(torch.cuda.device_count()))
 
     def setup_wandb(self):

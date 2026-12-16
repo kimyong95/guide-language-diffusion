@@ -149,9 +149,9 @@ class Aerodynamic:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
 
     def extract_code(self, response: str) -> str | None:
-        """Returns the longest code block stripped of its python tag, or None without code."""
+        """Returns the last code block stripped of its python tag, dedented, or None without code."""
         codes = self.CODE_BLOCK.findall(response)
-        return (max(codes, key=len).strip() or None) if codes else None
+        return (textwrap.dedent(codes[-1]).strip() or None) if codes else None
 
     def evaluate(self, responses: list[str]) -> list[float]:
         """Evaluates the responses with evaluate_one_async, concurrency at a time, blocking until all are done.
@@ -533,9 +533,9 @@ class ScsTask:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))  # The paper leaves two blank lines between solutions.
 
     def extract_code(self, response: str) -> str | None:
-        """The response's longest code block, its python tag dropped, stripped; None without one."""
+        """The response's last code block, its python tag dropped, dedented, stripped; None without one."""
         codes = self.CODE_BLOCK.findall(response)
-        return max(codes, key=len).strip() if codes else None
+        return (textwrap.dedent(codes[-1]).strip() or None) if codes else None
 
     def evaluate_one(self, code: str | None) -> float:
         """reward_sign * the metric of what the code's function returns; -inf without code, when the evaluator rejects
@@ -1145,14 +1145,23 @@ class AnalogueCircuit:
     alone for the first generation of sequential conditioned sampling (SCS), followed by netlists from previous attempts
     with their rewards for its later generations.
 
-    A response's netlist is its longest code block, PySpice code defining circuit. It runs in its own process of
-    EVALUATE_PYTHON, the pixi environment analogcoder's, killed after TIMEOUT seconds, concurrency at a time, as one
-    trial of AnalogCoder-Pro's sizing study, circuit_optimizer_helper.objective, at the netlist's own values: the
-    inputs are biased at the voltage find_dc_operating_point picks for Vout near half the supply, and evaluate_circuit
-    measures TARGET, the objective run.py sizes the task for: the DC gain in dB, the GBW in MHz with a 10 pF load, or
-    the FoM, GBW in MHz × 100 pF / power in mW with a 100 pF load, GBW and FoM multiplied by 1e-9 when the DC gain is
-    below 1. A trial that fails, scoring the helper's failure score, is invalid. [ours] run.py's repair conversation,
-    its checks before sizing and the Bayesian sizing are left out.
+    A response's netlist is its last code block, PySpice code defining circuit. It runs in its own process of
+    EVALUATE_PYTHON, the pixi environment analogcoder's, killed after TIMEOUT seconds, concurrency at a time, through
+    the steps of one trial of AnalogCoder-Pro's sizing study, circuit_optimizer_helper's _run_simulation, at the
+    netlist's own values: the inputs are biased at the voltage find_dc_operating_point picks for Vout near half the
+    supply, and evaluate_circuit measures TARGET, the objective run.py sizes the task for: the DC gain in dB, the GBW in
+    MHz with a 10 pF load, or the FoM, GBW in MHz × 100 pF / power in mW with a 100 pF load.
+
+    [ours] In place of run.py's checks before sizing, a netlist is invalid unless it passes these must-checks: it has
+    the sources Vinp and Vinn; it holds only MOSFETs of model.py's unmodified nmos_params and pmos_params, given w and l
+    alone with 45 nm ≤ L ≤ 1 µm and 1 ≤ W/L ≤ 500, the W/L of MOSFETs in parallel, of one model with the same gate,
+    bulk, and drain and source, summed, positive resistors and capacitors, and voltage sources from a node to ground,
+    gnd or 0, of 0 to 1.2 V DC and no AC but the inputs' from set_circuit_bias, without raw SPICE, includes or
+    libraries, its values as ngspice reads them at the operating point evaluate_circuit scores; evaluate_circuit
+    succeeds, with Vdd at 1.2 V, a positive power, a finite GBW and a finite DC gain above 0 dB; and at 100 Hz, at the
+    bias and load evaluate_circuit scores, the differential gain |A_p − A_n| is above 1e-5 and above the common-mode
+    gain |A_p + A_n| by 1e-5, the gains problem_check/Opamp.py compares. run.py's repair conversation, its
+    parameterization by the model and the Bayesian sizing are left out.
 
     Attributes:
         concurrency: int, netlists simulated at once
@@ -1186,6 +1195,8 @@ class AnalogueCircuit:
         # circuit.MOSFET(name, drain, gate, source, bulk, model='nmos_model', w=w, l=l)
         ```
         The output node is Vout. The inputs' DC voltage is then set for Vout near 0.6 V.
+        Use only MOSFETs given w and l alone, with 45 nm ≤ l ≤ 1 µm and 1 ≤ w/l ≤ 500 (summed over MOSFETs in parallel),
+        resistors, capacitors, and DC voltage sources of 0 to 1.2 V from a node to ground.
         The metric is {description}; higher is better.
     """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
@@ -1206,22 +1217,88 @@ class AnalogueCircuit:
     CODE_BLOCK = re.compile(r"```(?:python)?\n?(.*?)```", re.DOTALL)
     EVALUATE_PYTHON = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pixi/envs/analogcoder/bin/python")
     EVALUATE_SCRIPT = inspect.cleandoc("""
+        import collections
         import json
+        import math
         import sys
 
-        import optuna
+        from PySpice.Spice.BasicElement import Capacitor, Mosfet, Resistor, VoltageSource
+        from PySpice.Unit import u_Hz
 
         code_path, target, analog_coder_dir = sys.argv[1:]
         sys.path[:0] = [f"{analog_coder_dir}/mosfet_model", f"{analog_coder_dir}/optimize"]
         import circuit_optimizer_helper as helper
+        from model import nmos_params, pmos_params
 
-        def create_circuit(params):
+        MODELS = [("nmos", dict(nmos_params)), ("pmos", dict(pmos_params))]  # Copied before the netlist's code runs.
+        PARAMETERS = {Mosfet: ("w", "l"), Resistor: ("resistance",), Capacitor: ("capacitance",), VoltageSource: ("dc", "acmag")}
+
+        def within(value, low, high):
+            return low * (1 - 1e-9) <= value <= high * (1 + 1e-9)  # ngspice's values carry rounding errors.
+
+        def node(pin):
+            name = str(pin.node).lower()  # ngspice's node names ignore case, and its gnd is 0.
+            return "0" if name == "gnd" else name
+
+        def is_cmos(circuit):
+            return (
+                {"Vinp", "Vinn"} <= set(circuit.element_names) and not (circuit.raw_spice or circuit._includes or circuit._libs)
+                and all((model.model_type.lower(), model._parameters) in MODELS for model in circuit.models)
+                and all(type(element) in PARAMETERS and not element.raw_spice for element in circuit.elements)
+                and all(node(element.minus) == "0" for element in circuit.elements if type(element) is VoltageSource)
+                and all(
+                    {p.attribute_name for p in element._optional_parameters.values() if getattr(element, p.attribute_name) not in (None, False)} == {"width", "length"}
+                    for element in circuit.elements if type(element) is Mosfet
+                )
+            )
+
+        def has_cmos_values(circuit):
+            simulator = circuit.simulator(temp=25)
+            simulator.save_internal_parameters(*(f"@{element.name}[{p}]" for element in circuit.elements for p in PARAMETERS[type(element)]))
+            analysis = simulator.operating_point()
+            values = {element.name: [float(analysis[f"@{element.name}[{p}]"][0]) for p in PARAMETERS[type(element)]] for element in circuit.elements}
+            parallel_ratios = collections.defaultdict(float)  # Σ W/L of the MOSFETs in parallel
+            for element in circuit.elements:
+                if type(element) is Mosfet:
+                    w, l = values[element.name]
+                    parallel_ratios[node(element.gate), node(element.bulk), frozenset((node(element.drain), node(element.source))), element.model.lower()] += w / l
+            return all(is_cmos_value(element, *values[element.name]) for element in circuit.elements) and all(within(ratio, 1, 500) for ratio in parallel_ratios.values())
+
+        def is_cmos_value(element, *values):
+            if type(element) is Mosfet:
+                w, l = values
+                return within(l, 45e-9, 1e-6) and within(w / l, 1, 500)
+            if type(element) is VoltageSource:
+                dc, acmag = values
+                return within(dc, 0, 1.2) and (acmag == 0 or element.name in ("Vinp", "Vinn"))  # set_circuit_bias gives these AC.
+            return values[0] > 0
+
+        def ac_gain(circuit):
+            analysis = circuit.simulator(temp=25).ac(start_frequency=100 @ u_Hz, stop_frequency=100 @ u_Hz, number_of_points=1, variation="dec")
+            return abs(analysis["vout"].as_ndarray()[0]) / 0.5e-9  # set_circuit_bias's AC input is 0.5 nV a source.
+
+        def evaluate(code_path, target):
             namespace = {}
             exec(open(code_path).read(), namespace)
-            return namespace["circuit"]
+            circuit = namespace["circuit"]
+            if not is_cmos(circuit):
+                return None
+            v_name = helper._find_input_source(circuit)
+            circuit = helper.set_circuit_bias(circuit, v_name, helper.find_dc_operating_point(circuit.simulator(), v_name, circuit))
+            reward, info = helper.evaluate_circuit(circuit, target)
+            if info["gain"] is None or not all(map(math.isfinite, (reward, info["gain"], info["gbw"], info["power"]))) or info["gain"] <= 0 or not has_cmos_values(circuit):
+                return None
+            dm_gain = ac_gain(circuit)
+            vinn = circuit.element("Vinn")
+            vinn.dc_value = vinn.dc_value.replace("ac -0.5n", "ac 0.5n")
+            cm_gain = ac_gain(circuit)
+            return reward if dm_gain > 1e-5 and dm_gain > cm_gain + 1e-5 else None
 
-        reward = helper.objective(optuna.trial.FixedTrial({}), create_circuit, {}, target)
-        print(json.dumps({"reward": None if reward == helper._failure_score(target) else reward}))
+        try:
+            reward = evaluate(code_path, target)
+        except Exception:
+            reward = None
+        print(json.dumps({"reward": reward}))
     """)
 
     def __init__(self, concurrency: int):
@@ -1259,9 +1336,9 @@ class AnalogueCircuit:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
     def extract_code(self, response: str) -> str | None:
-        """The response's longest code block, its python tag dropped, stripped; None without one."""
+        """The response's last code block, its python tag dropped, dedented, stripped; None without one."""
         codes = self.CODE_BLOCK.findall(response)
-        return (max(codes, key=len).strip() or None) if codes else None
+        return (textwrap.dedent(codes[-1]).strip() or None) if codes else None
 
     def evaluate(self, responses: list[str]) -> list[float]:
         """Evaluates the responses with evaluate_one_async, concurrency at a time, blocking until all are done.
@@ -1288,8 +1365,8 @@ class AnalogueCircuit:
             semaphore: asyncio.Semaphore, held during the simulation
 
         Returns:
-            The objective; -inf without code, for an invalid netlist, a nonfinite objective or when the process fails,
-            with exceptions printed to stderr.
+            The objective; -inf without code, for a netlist failing a must-check, a nonfinite objective or when the
+            process fails, with exceptions printed to stderr.
         """
         code = self.extract_code(response)
         if not code:
@@ -1438,10 +1515,10 @@ class SymbolicRegression:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
 
     def extract_code(self, response: str) -> str | None:
-        """Extracts candidate code from the longest code block, valid Python response, or LLM-SR completion."""
+        """Extracts candidate code from the last code block, valid Python response, or LLM-SR completion."""
         codes = self.CODE_BLOCK.findall(response)
         if codes:
-            return textwrap.dedent(max(codes, key=len)).strip() or None
+            return textwrap.dedent(codes[-1]).strip() or None
         if not response.strip():
             return None
         dedented = textwrap.dedent(response).strip()
