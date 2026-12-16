@@ -63,12 +63,14 @@ torchaudio = { version = "==2.11.0.dev20261126", index = "https://download.pytor
 torchaudio = { version = "==2.11.0.dev20261126", index = "https://download.pytorch.org/whl/nightly/cu132" }
 
 [tool.pixi.activation.env]
-LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 PYTHONPATH = "$PIXI_WORKSPACE_ROOT:$PIXI_WORKSPACE_ROOT/packages/code_evo_simple_baselines:$PIXI_WORKSPACE_ROOT/packages/LLM-SR"
 SSL_CERT_FILE = "$CONDA_PREFIX/ssl/cacert.pem"
 
+[tool.pixi.target.linux-64.activation.env]
+LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
 [tool.pixi.target.linux-aarch64.activation.env]
-LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat:$CONDA_PREFIX/targets/sbsa-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+LD_LIBRARY_PATH = "$CONDA_PREFIX/targets/sbsa-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 ################# MatLLMSearch #################
 
