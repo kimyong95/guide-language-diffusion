@@ -1273,10 +1273,9 @@ class AnalogueCircuit:
     PROMPT_TEMPLATE = inspect.cleandoc("""
         Design {task}.
 
-        Write its netlist as PySpice code within a ```python block, starting as follows:
+        Write its netlist as PySpice code in a single ```python block defining `circuit` only (do not run any simulation), starting as follows:
         ```python
         from PySpice.Spice.Netlist import Circuit
-        from PySpice.Unit import *
         from model import nmos_params, pmos_params  # 45 nm MOSFETs, threshold voltage 0.22 V
 
         circuit = Circuit('opamp')
@@ -1285,8 +1284,10 @@ class AnalogueCircuit:
         circuit.V('dd', 'Vdd', circuit.gnd, 1.2)
         circuit.V('inp', 'Vinp', circuit.gnd, 0.6)
         circuit.V('inn', 'Vinn', circuit.gnd, 0.6)
-        # circuit.MOSFET(name, drain, gate, source, bulk, model='nmos_model', w=w, l=l)
+        # Use plain SI numbers (e.g., w=10e-6, l=45e-9; R in ohms like 10e3; C in farads like 1e-12).
+        # circuit.MOSFET(name, drain, gate, source, bulk, model='nmos_model', w=10e-6, l=45e-9)
         ```
+        Use only MOSFETs (45 nm <= l <= 1e-6, 1 <= w/l <= 500 including parallel devices), positive R/C, and grounded DC voltage sources (0 to 1.2 V).
         The output node is Vout. The inputs' DC voltage is then set for Vout near 0.6 V.
         The metric is {description}; higher is better.
     """)
@@ -1348,7 +1349,7 @@ class AnalogueCircuit:
                 and all(type(element) in PARAMETERS and not element.raw_spice for element in circuit.elements)
                 and all(node(element.minus) == "0" for element in circuit.elements if type(element) is VoltageSource)
                 and all(
-                    {p.attribute_name for p in element._optional_parameters.values() if getattr(element, p.attribute_name) not in (None, False)} == {"width", "length"}
+                    {p.attribute_name for p in element._optional_parameters.values() if (value := getattr(element, p.attribute_name)) is not None and value is not False} == {"width", "length"}
                     for element in circuit.elements if type(element) is Mosfet
                 )
             )

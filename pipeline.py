@@ -78,11 +78,13 @@ SAMPLING_PARAMS = {
 }
 
 
-def model_path(model_name):
-    """The Hugging Face repo of a QUANT_MODELS name in the visible GPU's best format: NVFP4 from Blackwell (sm100), FP8
-    from Ada and Hopper (sm89), INT4 below."""
-    sm = get_device_sm()
-    return QUANT_MODELS[model_name]["nvfp4" if sm >= 100 else "fp8" if sm >= 89 else "int4"]
+def model_path(model_name, quant="auto"):
+    """The Hugging Face repo of a QUANT_MODELS name in quant ('int4', 'fp8', 'nvfp4'), or when 'auto', the visible
+    GPU's best format: NVFP4 from Blackwell (sm100), FP8 from Ada and Hopper (sm89), INT4 below."""
+    if quant == "auto":
+        sm = get_device_sm()
+        quant = "nvfp4" if sm >= 100 else "fp8" if sm >= 89 else "int4"
+    return QUANT_MODELS[model_name][quant]
 
 
 @contextlib.contextmanager
@@ -102,7 +104,7 @@ def kv_cache(engine):
 class Pipeline:
     """Generation with SGLang, tensor parallel over every visible GPU, its KV cache held only while generating."""
 
-    def __init__(self, model_name, max_new_tokens, enable_thinking=False, reasoning_effort=None, seed=0, **kwargs):
+    def __init__(self, model_name, max_new_tokens, enable_thinking=False, reasoning_effort=None, seed=0, quant="auto", **kwargs):
         """Loads the model, sampling under its SAMPLING_PARAMS of the mode enable_thinking picks.
 
         Args:
@@ -112,17 +114,18 @@ class Pipeline:
             reasoning_effort: str | None, Qwen's chat-template thinking budget, e.g. "medium"; None leaves the
                 template's default
             seed: int
+            quant: str, one of "auto", "int4", "fp8", "nvfp4"; "auto" selects by GPU compute capability
             **kwargs: passed to sglang.Engine
 
         Raises:
-            KeyError: SAMPLING_PARAMS has no such model, or not its mode
+            KeyError: SAMPLING_PARAMS has no such model, or not its mode, or QUANT_MODELS has no such quant
         """
         self.max_new_tokens = max_new_tokens
         self.enable_thinking = enable_thinking
         self.reasoning_effort = reasoning_effort
         self.sampling_params = SAMPLING_PARAMS[model_name]["thinking" if enable_thinking else "instruct"]
         self.engine = GroupEngine(
-            model_path=model_path(model_name),
+            model_path=model_path(model_name, quant=quant),
             tp_size=torch.cuda.device_count(),
             random_seed=seed,
             enable_custom_logit_processor=True,
