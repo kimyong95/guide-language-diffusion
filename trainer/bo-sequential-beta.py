@@ -6,9 +6,9 @@ RAW_SAMPLING_PARAMS while fewer than N distinct responses exist):
 1. Proposes config.M vectors β^{(1)}, ..., β^{(M)} on the zero-mean unit-variance sphere {Σ β_i = 0, ||β||_2^2 = N}
    by sequential batch maximization of numerically stable LogEI (ξ = 0), with GP prior aligned to standardized rewards
    r_tilde and observation noise variance config.bo.noise_variance.
-2. For each β^{(m)}, draws an i.i.d. random partition of the N responses into n = N / E disjoint prompts of E examples
-   (each prompt internally sorted highest-reward first), aggregates member betas into prompt-level β_tilde ∈ R^n, and
-   computes closed-form product weights w* ∈ R^n:
+2. Partitions the N top responses contiguously by descending reward rank into n = N / E disjoint prompts of E examples
+   ([0..E-1], [E..2E-1], ...), aggregates each β^{(m)} into prompt-level β_tilde ∈ R^n by group mean, and computes
+   closed-form product weights w* ∈ R^n:
        w*_j = 1/n + sqrt(n - 1/n) * (β_tilde_j - mean(β_tilde)) / ||β_tilde - mean(β_tilde)||_2.
 3. Samples all M product distributions in one group_generate(..., mode="product") call at config.temperature, evaluates
    rewards, filters exact string echoes of current top-N parent responses as invalid (-inf) for the GP, and updates the
@@ -235,9 +235,10 @@ class Trainer(BaseTrainer):
         )
 
     def setup_pipeline(self, **kwargs):
-        """BaseTrainer's pipeline, sampling under RAW_SAMPLING_PARAMS at config.temperature (0 greedy)."""
+        """BaseTrainer's pipeline; uses pipeline.SAMPLING_PARAMS if config.use_default_sampling_params, else RAW_SAMPLING_PARAMS at config.temperature."""
         super().setup_pipeline(**kwargs)
-        self.pipeline.sampling_params = {**RAW_SAMPLING_PARAMS, "temperature": self.config.temperature}
+        if not self.config.use_default_sampling_params:
+            self.pipeline.sampling_params = {**RAW_SAMPLING_PARAMS, "temperature": self.config.temperature}
 
     def update_ranked(self, responses: list[str], rewards: list[float]):
         """Records all distinct finite responses under their stripped text, keeping the highest-rewarded copy."""
@@ -251,25 +252,14 @@ class Trainer(BaseTrainer):
         items = sorted(self.ranked.values(), key=lambda item: item[1], reverse=True)
         return items[:self.config.N]
 
-    def random_grouping(
-        self,
-        top_items: list[tuple[str, float]],
-        beta: torch.Tensor,
-    ) -> tuple[list[str], torch.Tensor]:
-        """Randomly partitions the N top responses into n = N / E disjoint prompts (internally sorted descending by
-        reward), aggregates member betas by mean into β_tilde ∈ R^n, and computes optimal weights w* ∈ R^n."""
+    def group_prompts(self, top_items: list[tuple[str, float]]) -> list[str]:
+        """Partitions the N top responses contiguously by descending reward rank into n = N / E disjoint prompts."""
         N, E = self.config.N, self.config.E
-        n = N // E
-        perm = torch.randperm(N).tolist()
         prompts = []
-        beta_tilde = torch.empty(n, dtype=torch.float64)
-        for j in range(n):
-            # Sorting indices in ascending order preserves descending reward order inside each prompt.
-            group_idx = sorted(perm[j * E : (j + 1) * E])
-            group_items = [top_items[i] for i in group_idx]
+        for j in range(N // E):
+            group_items = top_items[j * E : (j + 1) * E]
             prompts.append(self.task.prompt_with_rewards([r for r, _ in group_items], [y for _, y in group_items]))
-            beta_tilde[j] = beta[group_idx].mean()
-        return prompts, beta_to_weights(beta_tilde)
+        return prompts
 
     def propose_betas(
         self,
@@ -350,7 +340,8 @@ class Trainer(BaseTrainer):
             if len(self.ranked) < N:
                 # Seed distinct responses from the unconditioned task prompt until N distinct responses exist.
                 seed_prompts = [task.prompt()] * M
-                responses = self.pipeline.generate(seed_prompts, sampling_params=RAW_SAMPLING_PARAMS)
+                seed_sampling_params = None if self.config.use_default_sampling_params else RAW_SAMPLING_PARAMS
+                responses = self.pipeline.generate(seed_prompts, sampling_params=seed_sampling_params)
                 raw_rewards = [float(r) for r in task.evaluate(responses)]
                 self.update_ranked(responses, raw_rewards)
 
@@ -374,11 +365,9 @@ class Trainer(BaseTrainer):
                 r_tilde, pool_mean, pool_std = pool_reward_stats(top_rewards)
 
                 betas = self.propose_betas(B_hist, L_all_hist, B_valid, y_valid, m0_valid, L_valid, r_tilde, length_scale)
-                all_prompts, all_weights = [], []
-                for beta in betas:
-                    prompts_m, w_m = self.random_grouping(top_items, beta)
-                    all_prompts.append(prompts_m)
-                    all_weights.append(w_m.tolist())
+                prompts = self.group_prompts(top_items)
+                all_prompts = [prompts] * len(betas)
+                all_weights = [beta_to_weights(beta.view(N // self.config.E, self.config.E).mean(dim=1)).tolist() for beta in betas]
 
                 responses = self.pipeline.group_generate(all_prompts, all_weights, mode="product")
                 raw_rewards = [float(r) for r in task.evaluate(responses)]
