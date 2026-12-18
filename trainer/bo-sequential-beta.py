@@ -1,18 +1,9 @@
-"""Searches config.task.name's responses toward a higher reward by single-loop Bayesian optimization over the
-response-level tilting parameters β ∈ R^N (guide.md), with greedy decoding (config.temperature = 0).
+"""Single-loop sequential Bayesian optimization over prompt-level tilting parameters β ∈ R^N (guide.md).
 
-Each of config.L iterations operates on the current top-N distinct finite responses (seeding via task.prompt() under
-RAW_SAMPLING_PARAMS while fewer than N distinct responses exist):
-1. Proposes config.M vectors β^{(1)}, ..., β^{(M)} on the zero-mean unit-variance sphere {Σ β_i = 0, ||β||_2^2 = N}
-   by sequential batch maximization of numerically stable LogEI (ξ = 0), with GP prior aligned to standardized rewards
-   r_tilde and observation noise variance config.bo.noise_variance.
-2. Partitions the N top responses contiguously by descending reward rank into n = N / E disjoint prompts of E examples
-   ([0..E-1], [E..2E-1], ...), aggregates each β^{(m)} into prompt-level β_tilde ∈ R^n by group mean, and computes
-   closed-form product weights w* ∈ R^n:
-       w*_j = 1/n + sqrt(n - 1/n) * (β_tilde_j - mean(β_tilde)) / ||β_tilde - mean(β_tilde)||_2.
-3. Samples all M product distributions in one group_generate(..., mode="product") call at config.temperature, evaluates
-   rewards, filters exact string echoes of current top-N parent responses as invalid (-inf) for the GP, and updates the
-   top-N distinct archive with all novel finite responses.
+First seeds N * E distinct finite responses via task.prompt() (counted in init_objective_evaluations), then runs L
+steps of 1 evaluation each. Whenever a better sample changes the top-(N * E) pool, the optimizer resets with the new
+standardized prompt-best prior. Observed rewards are normalized by the prior's (mean, std) with lower outlier clipping
+at z >= -3.0 (no upper clip).
 
 Usage: python trainer/bo-sequential-beta.py --config config/bo-sequential-beta.py
 """
@@ -41,399 +32,281 @@ RAW_SAMPLING_PARAMS = {
 }
 
 
-def kernel(X1: torch.Tensor, X2: torch.Tensor, length_scale: float) -> torch.Tensor:
-    """Unit-variance RBF kernel between rows of X1 and X2."""
-    return torch.exp(-torch.cdist(X1, X2).square() / (2.0 * length_scale ** 2))
+class BayesianOptimizer:
+    """GP Bayesian optimizer maximizing LogEI (ξ = 0) over the sphere {x ∈ R^d : Σ x_i = 0, ||x||_2 = sqrt(d)}.
 
-
-def cholesky(A: torch.Tensor) -> torch.Tensor:
-    """Lower Cholesky factor of symmetric PSD matrix A with minimal diagonal jitter."""
-    eye = torch.eye(len(A), dtype=A.dtype)
-    for jitter in [0.0, 1e-8, 1e-6, 1e-4, 1e-2, 1e-1]:
-        L, info = torch.linalg.cholesky_ex(A + jitter * eye)
-        if info == 0:
-            return L
-    raise torch.linalg.LinAlgError("matrix is not positive semi-definite")
-
-
-def cholesky_append(L: torch.Tensor, K_old_new: torch.Tensor, K_new_new: torch.Tensor) -> torch.Tensor:
-    """Extends lower Cholesky factor L of A to [[A, K_old_new], [K_old_new.T, K_new_new]] exactly."""
-    if len(L) == 0:
-        return cholesky(K_new_new)
-    L_21 = torch.linalg.solve_triangular(L, K_old_new, upper=False).T
-    S = K_new_new - L_21 @ L_21.T
-    L_22 = cholesky(0.5 * (S + S.T))
-    zeros = torch.zeros(len(L), len(L_22), dtype=L.dtype)
-    return torch.cat([torch.cat([L, zeros], dim=1), torch.cat([L_21, L_22], dim=1)], dim=0)
-
-
-def pool_reward_stats(rewards: list[float]) -> tuple[torch.Tensor, float, float]:
-    """Returns (r_tilde, mean, std) for the current top-N pool rewards, with ||r_tilde||_2 = sqrt(N)."""
-    r = torch.tensor(rewards, dtype=torch.float64)
-    mean = float(r.mean().item())
-    std = float(r.std(unbiased=False).item())
-    if std <= 1e-12:
-        r_fallback = torch.linspace(1.0, -1.0, len(rewards), dtype=torch.float64)
-        r_tilde = (r_fallback - r_fallback.mean()) / r_fallback.std(unbiased=False)
-        return r_tilde, mean, 1.0
-    return (r - mean) / std, mean, std
-
-
-def project_beta(B: torch.Tensor) -> torch.Tensor:
-    """Projects each row of B onto the zero-mean unit-variance sphere {β ∈ R^N : Σ β_i = 0, ||β||_2 = sqrt(N)}."""
-    N = B.shape[-1]
-    U = B - B.mean(dim=-1, keepdim=True)
-    return math.sqrt(N) * U / U.norm(dim=-1, keepdim=True).clamp(min=1e-12)
-
-
-def beta_to_weights(beta_tilde: torch.Tensor) -> torch.Tensor:
-    """Closed-form optimal product weights w* ∈ R^n on {Σ w_j = 1, (1/n) Σ w_j^2 = 1} given prompt betas β_tilde."""
-    n = len(beta_tilde)
-    U = beta_tilde - beta_tilde.mean()
-    norm = U.norm()
-    if norm <= 1e-12:
-        return torch.full((n,), 1.0 / n, dtype=torch.float64)
-    return 1.0 / n + math.sqrt(n - 1.0 / n) * U / norm
-
-
-def log_ei_from_z(z: torch.Tensor) -> torch.Tensor:
-    """Computes log(z Φ(z) + φ(z)) stably and differentiably for all z ∈ (-∞, ∞)."""
-    inv_sqrt2 = 1.0 / math.sqrt(2.0)
-    log_sqrt2pi = 0.5 * math.log(2.0 * math.pi)
-
-    z_hi = z.clamp(min=-11.0)
-    phi = torch.exp(-0.5 * z_hi.square() - log_sqrt2pi)
-    Phi = 0.5 * torch.special.erfc(-z_hi * inv_sqrt2)
-    log_h_hi = torch.log((z_hi * Phi + phi).clamp(min=1e-300))
-
-    t = (-z).clamp(min=9.0)
-    t2 = t.square()
-    asym = (1.0 - 3.0 / t2 + 15.0 / (t2 * t2)).clamp(min=1e-12)
-    log_h_lo = -0.5 * t2 - log_sqrt2pi - 2.0 * torch.log(t) + torch.log(asym)
-    return torch.where(z > -10.0, log_h_hi, log_h_lo)
-
-
-class Posterior:
-    """GP posterior over β ∈ R^N with reward-aligned linear prior m_0(β) = prior_scale * (β · r_tilde) / N.
-
-    Mean conditions on valid (finite, non-echoed) observations; variance conditions on all observations (valid, failed,
-    and pending batch points).
+    Prior mean is linear in x: m_0(x) = prior_scale * (x · prior) / d.
     """
+
+    @staticmethod
+    def rbf_kernel(X1: torch.Tensor, X2: torch.Tensor, length_scale: float) -> torch.Tensor:
+        return torch.exp(-torch.cdist(X1, X2).square() / (2.0 * length_scale ** 2))
+
+    @staticmethod
+    def cholesky(A: torch.Tensor) -> torch.Tensor:
+        eye = torch.eye(len(A), dtype=A.dtype)
+        for jitter in (0.0, 1e-8, 1e-6, 1e-4, 1e-2, 1e-1):
+            L, info = torch.linalg.cholesky_ex(A + jitter * eye)
+            if info == 0:
+                return L
+        raise torch.linalg.LinAlgError("matrix is not positive semi-definite")
+
+    @classmethod
+    def cholesky_append(cls, L: torch.Tensor, K_old_new: torch.Tensor, K_new_new: torch.Tensor) -> torch.Tensor:
+        if len(L) == 0:
+            return cls.cholesky(K_new_new)
+        L_21 = torch.linalg.solve_triangular(L, K_old_new, upper=False).T
+        S = K_new_new - L_21 @ L_21.T
+        L_22 = cls.cholesky(0.5 * (S + S.T))
+        zeros = torch.zeros(len(L), len(L_22), dtype=L.dtype)
+        return torch.cat([torch.cat([L, zeros], dim=1), torch.cat([L_21, L_22], dim=1)], dim=0)
+
+    @staticmethod
+    def project_sphere(X: torch.Tensor) -> torch.Tensor:
+        """Projects rows of X onto {x ∈ R^d : Σ x_i = 0, ||x||_2 = sqrt(d)}."""
+        U = X - X.mean(dim=-1, keepdim=True)
+        return math.sqrt(X.shape[-1]) * U / U.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+
+    @staticmethod
+    def log_ei_from_z(z: torch.Tensor) -> torch.Tensor:
+        """Numerically stable, differentiable log(z Φ(z) + φ(z)) for all z ∈ (-∞, ∞)."""
+        inv_sqrt2 = 1.0 / math.sqrt(2.0)
+        log_sqrt2pi = 0.5 * math.log(2.0 * math.pi)
+
+        z_hi = z.clamp(min=-11.0)
+        phi = torch.exp(-0.5 * z_hi.square() - log_sqrt2pi)
+        Phi = 0.5 * torch.special.erfc(-z_hi * inv_sqrt2)
+        log_h_hi = torch.log((z_hi * Phi + phi).clamp(min=1e-300))
+
+        t = (-z).clamp(min=9.0)
+        t2 = t.square()
+        asym = (1.0 - 3.0 / t2 + 15.0 / (t2 * t2)).clamp(min=1e-12)
+        log_h_lo = -0.5 * t2 - log_sqrt2pi - 2.0 * torch.log(t) + torch.log(asym)
+        return torch.where(z > -10.0, log_h_hi, log_h_lo)
 
     def __init__(
         self,
-        N: int,
-        r_tilde: torch.Tensor,
-        B_valid: torch.Tensor,
-        y_valid: torch.Tensor,
-        m0_valid: torch.Tensor,
-        B_all: torch.Tensor,
-        length_scale: float,
-        noise_variance: float,
-        prior_scale: float,
-        y_best_floor: float = -math.inf,
-        L_valid: torch.Tensor | None = None,
-        L_all: torch.Tensor | None = None,
+        dim: int,
+        length_scale: float | None = None,
+        noise_variance: float = 0.0,
+        prior_scale: float = 1.0,
+        num_candidates: int = 2000,
+        num_starts: int = 10,
     ):
-        self.N = N
-        self.r_tilde = r_tilde
-        self.B_valid = B_valid
-        self.B_all = B_all
-        self.length_scale = length_scale
+        self.d = dim
+        self.length_scale = length_scale if (length_scale and length_scale > 0) else math.sqrt(dim)
+        self.noise_variance = noise_variance
         self.prior_scale = prior_scale
+        self.num_candidates = num_candidates
+        self.num_starts = num_starts
+        self.reset()
 
-        self.H_all = len(B_all)
-        self.H_valid = len(B_valid)
+    def reset(self, prior: torch.Tensor | None = None):
+        """Clears all observations (X, Y) and sets the linear prior vector."""
+        self.prior = torch.zeros(self.d, dtype=torch.float64) if prior is None else prior.to(dtype=torch.float64)
+        self.X = torch.zeros(0, self.d, dtype=torch.float64)
+        self.Y = torch.zeros(0, dtype=torch.float64)
+        self.L = torch.zeros(0, 0, dtype=torch.float64)
 
-        if self.H_all > 0:
-            if L_all is not None:
-                self.L_all = L_all
-            else:
-                eye_all = torch.eye(self.H_all, dtype=torch.float64)
-                self.L_all = cholesky(kernel(B_all, B_all, length_scale) + noise_variance * eye_all)
+    def observe(self, x: torch.Tensor, y: float):
+        """Records one finite observation (x, y)."""
+        x_row = x.to(dtype=torch.float64)[None]
+        K_old_new = self.rbf_kernel(self.X, x_row, self.length_scale) if len(self.X) else torch.zeros(0, 1, dtype=torch.float64)
+        K_new_new = torch.tensor([[1.0 + self.noise_variance]], dtype=torch.float64)
+        self.L = self.cholesky_append(self.L, K_old_new, K_new_new)
+        self.X = torch.cat([self.X, x_row], dim=0)
+        self.Y = torch.cat([self.Y, torch.tensor([y], dtype=torch.float64)], dim=0)
 
-        if self.H_valid > 0:
-            # y_valid is already normalized per-step by its active pool's (mean, std).
-            residual = y_valid - m0_valid
-            if L_valid is None:
-                eye_valid = torch.eye(self.H_valid, dtype=torch.float64)
-                L_valid = cholesky(kernel(B_valid, B_valid, length_scale) + noise_variance * eye_valid)
-            self.alpha = torch.cholesky_solve(residual[:, None], L_valid)[:, 0]
-            self.y_best_tilde = max(float(y_valid.max().item()), y_best_floor)
-        else:
-            self.y_best_tilde = max(float(prior_scale), y_best_floor)
-
-    def prior_mean(self, B: torch.Tensor) -> torch.Tensor:
-        """Linear prior mean m_0(β) = prior_scale * (β · r_tilde) / N ∈ [-prior_scale, +prior_scale]."""
+    def prior_mean(self, X: torch.Tensor) -> torch.Tensor:
         if self.prior_scale == 0.0:
-            return torch.zeros(len(B), dtype=torch.float64)
-        return self.prior_scale * (B @ self.r_tilde) / self.N
+            return torch.zeros(len(X), dtype=torch.float64)
+        return self.prior_scale * (X @ self.prior) / self.d
 
-    def predict(self, B: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Posterior (mean, std) at each row of B (B_size, N)."""
-        m0 = self.prior_mean(B)
-        if self.H_all == 0:
-            return m0, torch.ones(len(B), dtype=torch.float64)
-        mean = m0 + kernel(B, self.B_valid, self.length_scale) @ self.alpha if self.H_valid > 0 else m0
-        V = torch.linalg.solve_triangular(self.L_all, kernel(self.B_all, B, self.length_scale), upper=False)
+    def predict(self, X: torch.Tensor, alpha: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        K_x = self.rbf_kernel(self.X, X, self.length_scale)
+        mean = self.prior_mean(X) + K_x.T @ alpha
+        V = torch.linalg.solve_triangular(self.L, K_x, upper=False)
         std = (1.0 - V.square().sum(0)).clamp(min=1e-12).sqrt()
         return mean, std
 
-    def log_ei(self, B: torch.Tensor) -> torch.Tensor:
-        """Numerically stable LogEI (ξ = 0) at each row of B (B_size, N)."""
-        mean, std = self.predict(B)
-        z = (mean - self.y_best_tilde) / std
-        return torch.log(std) + log_ei_from_z(z)
+    def log_ei(self, X: torch.Tensor, alpha: torch.Tensor, y_best: float) -> torch.Tensor:
+        mean, std = self.predict(X, alpha)
+        return torch.log(std) + self.log_ei_from_z((mean - y_best) / std)
+
+    def propose(self) -> torch.Tensor:
+        """Returns the single candidate x* ∈ R^d maximizing LogEI (ξ = 0)."""
+        if len(self.X) == 0:
+            if self.prior.norm().item() > 1e-12:
+                return self.project_sphere(self.prior[None])[0]
+            return self.project_sphere(torch.randn(1, self.d, dtype=torch.float64))[0]
+
+        residual = self.Y - self.prior_mean(self.X)
+        alpha = torch.cholesky_solve(residual[:, None], self.L)[:, 0]
+        y_best = float(self.Y.max().item())
+
+        eye = torch.eye(self.d, dtype=torch.float64)
+        X_cand = self.project_sphere(torch.cat([
+            torch.randn(self.num_candidates, self.d, dtype=torch.float64),
+            self.prior[None], -self.prior[None], eye, -eye,
+        ]))
+
+        with torch.no_grad():
+            starts = X_cand[self.log_ei(X_cand, alpha, y_best).topk(min(self.num_starts, len(X_cand))).indices]
+
+        def objective(u_np):
+            u = torch.tensor(u_np, dtype=torch.float64, requires_grad=True)
+            neg_acq = -self.log_ei(self.project_sphere(u[None]), alpha, y_best)[0]
+            (grad,) = torch.autograd.grad(neg_acq, u)
+            return neg_acq.item(), grad.numpy()
+
+        refined = [starts[0]]
+        for x0 in starts:
+            res = scipy.optimize.minimize(objective, x0.numpy(), method="L-BFGS-B", jac=True, options={"maxiter": 30})
+            refined.append(torch.tensor(res.x, dtype=torch.float64))
+
+        X_refined = self.project_sphere(torch.stack(refined))
+        with torch.no_grad():
+            return X_refined[self.log_ei(X_refined, alpha, y_best).argmax()]
 
 
-def maximize_log_ei(
-    posterior: Posterior,
-    N: int,
-    r_tilde: torch.Tensor,
-    num_candidates: int,
-    num_starts: int,
-) -> torch.Tensor:
-    """Maximizes LogEI (ξ = 0) over the zero-mean unit-variance sphere {Σ β_i = 0, ||β||_2 = sqrt(N)}."""
-    eye = torch.eye(N, dtype=torch.float64)
-    B_cand = project_beta(torch.cat([
-        torch.randn(num_candidates, N, dtype=torch.float64),
-        r_tilde[None],
-        -r_tilde[None],
-        eye,
-        -eye,
-    ]))
+def normalize_prior(rewards: list[float]) -> tuple[torch.Tensor, float, float]:
+    """Returns (r_tilde, mean, std) for the N prompt-best rewards, with ||r_tilde||_2 = sqrt(N)."""
+    r = torch.tensor(rewards, dtype=torch.float64)
+    mean, std = float(r.mean().item()), float(r.std(unbiased=False).item())
+    if std <= 1e-12:
+        fallback = torch.linspace(1.0, -1.0, len(rewards), dtype=torch.float64)
+        return (fallback - fallback.mean()) / fallback.std(unbiased=False), mean, 1.0
+    return (r - mean) / std, mean, std
 
-    with torch.no_grad():
-        starts = B_cand[posterior.log_ei(B_cand).topk(min(num_starts, len(B_cand))).indices]
 
-    def objective(u_np):
-        u = torch.tensor(u_np, dtype=torch.float64, requires_grad=True)
-        beta = project_beta(u[None])
-        neg_acq = -posterior.log_ei(beta)[0]
-        (grad,) = torch.autograd.grad(neg_acq, u)
-        return neg_acq.item(), grad.numpy()
-
-    refined = [starts[0]]
-    for b0 in starts:
-        res = scipy.optimize.minimize(objective, b0.numpy(), method="L-BFGS-B", jac=True, options={"maxiter": 30})
-        refined.append(torch.tensor(res.x, dtype=torch.float64))
-
-    B_refined = project_beta(torch.stack(refined))
-    with torch.no_grad():
-        return B_refined[posterior.log_ei(B_refined).argmax()]
+def beta_to_weights(beta: torch.Tensor) -> torch.Tensor:
+    """Closed-form product weights w* ∈ R^N on {Σ w_i = 1, (1/N) Σ w_i^2 = 1}."""
+    N = len(beta)
+    U = beta - beta.mean()
+    norm = U.norm()
+    if norm <= 1e-12:
+        return torch.full((N,), 1.0 / N, dtype=torch.float64)
+    return 1.0 / N + math.sqrt(N - 1.0 / N) * U / norm
 
 
 class Trainer(BaseTrainer):
 
     def __init__(self, config):
-        if config.N % config.E != 0 or config.N // config.E < 2:
-            raise ValueError(f"config.N ({config.N}) must be divisible by config.E ({config.E}) with n = N // E >= 2.")
+        if config.N < 2:
+            raise ValueError(f"config.N ({config.N}) must be >= 2.")
         super().__init__(config)
         self.weight_table = wandb.Table(
-            columns=["step", "idx", "beta", "w", "raw-reward", "bo-reward", "is-echo", "objective-evaluations"],
+            columns=["step", "beta", "w", "raw-reward", "bo-reward", "is-echo", "objective-evaluations"],
             log_mode="INCREMENTAL",
         )
 
     def setup_pipeline(self, **kwargs):
-        """BaseTrainer's pipeline; uses pipeline.SAMPLING_PARAMS if config.use_default_sampling_params, else RAW_SAMPLING_PARAMS at config.temperature."""
         super().setup_pipeline(**kwargs)
         if not self.config.use_default_sampling_params:
             self.pipeline.sampling_params = {**RAW_SAMPLING_PARAMS, "temperature": self.config.temperature}
 
     def update_ranked(self, responses: list[str], rewards: list[float]):
-        """Records all distinct finite responses under their stripped text, keeping the highest-rewarded copy."""
         for response, reward in zip(responses, rewards):
             key = response.strip()
             if key and math.isfinite(reward) and reward > self.ranked.get(key, (None, -math.inf))[1]:
                 self.ranked[key] = (response, reward)
 
-    def top_responses(self) -> list[tuple[str, float]]:
-        """Returns the current top-N distinct finite responses sorted highest-reward first."""
-        items = sorted(self.ranked.values(), key=lambda item: item[1], reverse=True)
-        return items[:self.config.N]
-
-    def group_prompts(self, top_items: list[tuple[str, float]]) -> list[str]:
-        """Partitions the N top responses contiguously by descending reward rank into n = N / E disjoint prompts."""
+    def build_prompts(self) -> tuple[list[str], list[float], set[str], tuple]:
+        """Builds N ranked prompts of E examples each from the top-(N * E) archive responses."""
         N, E = self.config.N, self.config.E
-        prompts = []
-        for j in range(N // E):
-            group_items = top_items[j * E : (j + 1) * E]
-            prompts.append(self.task.prompt_with_rewards([r for r, _ in group_items], [y for _, y in group_items]))
-        return prompts
-
-    def propose_betas(
-        self,
-        B_hist: torch.Tensor,
-        L_all_hist: torch.Tensor,
-        B_valid: torch.Tensor,
-        y_valid: torch.Tensor,
-        m0_valid: torch.Tensor,
-        L_valid: torch.Tensor,
-        r_tilde: torch.Tensor,
-        length_scale: float,
-    ) -> list[torch.Tensor]:
-        """Proposes a batch of config.M vectors β^{(1)}, ..., β^{(M)} via sequential LogEI (ξ = 0) with exact
-        incremental Cholesky variance reduction for pending batch points."""
-        N, M, cfg = self.config.N, self.config.M, self.config.bo
-        B_all = B_hist
-        L_all = L_all_hist
-
-        B_batch: list[torch.Tensor] = []
-        y_best_floor = -math.inf
-        for _ in range(M):
-            posterior = Posterior(
-                N=N,
-                r_tilde=r_tilde,
-                B_valid=B_valid,
-                y_valid=y_valid,
-                m0_valid=m0_valid,
-                B_all=B_all,
-                length_scale=length_scale,
-                noise_variance=cfg.noise_variance,
-                prior_scale=cfg.prior_scale,
-                y_best_floor=y_best_floor,
-                L_valid=L_valid if len(B_valid) > 0 else None,
-                L_all=L_all if len(B_all) > 0 else None,
-            )
-            if posterior.H_all == 0:
-                # First proposal starts directly at the reward-standardized prior β = r_tilde (guide.md).
-                beta_next = project_beta(r_tilde[None])[0]
-            else:
-                beta_next = maximize_log_ei(posterior, N, r_tilde, cfg.num_candidates, cfg.num_starts)
-            with torch.no_grad():
-                pred_mean = float(posterior.predict(beta_next[None])[0].item())
-            y_best_floor = max(y_best_floor, pred_mean)
-            B_batch.append(beta_next)
-
-            b_row = beta_next[None]
-            K_old_new = kernel(B_all, b_row, length_scale) if len(B_all) > 0 else torch.zeros(0, 1, dtype=torch.float64)
-            K_new_new = torch.tensor([[1.0 + cfg.noise_variance]], dtype=torch.float64)
-            L_all = cholesky_append(L_all, K_old_new, K_new_new)
-            B_all = torch.cat([B_all, b_row], dim=0)
-        return B_batch
-
-    def flush_tables(self, objective_evaluations: int):
-        wandb.log({
-            "objective-evaluations": objective_evaluations,
-            "responses": self.response_table,
-            "weights": self.weight_table,
-        })
+        top_items = sorted(self.ranked.values(), key=lambda item: item[1], reverse=True)[: N * E]
+        groups = [top_items[i * E : (i + 1) * E] for i in range(N)]
+        prompts = [self.task.prompt_with_rewards([r for r, _ in g], [y for _, y in g]) for g in groups]
+        prior_rewards = [g[0][1] for g in groups]
+        parents = {r.strip() for r, _ in top_items}
+        signature = tuple((r.strip(), y) for r, y in top_items)
+        return prompts, prior_rewards, parents, signature
 
     def run(self):
-        """Runs config.L iterations of config.M evaluations in a single loop."""
-        task, N, M, cfg = self.task, self.config.N, self.config.M, self.config.bo
-        length_scale = cfg.length_scale if cfg.length_scale > 0 else math.sqrt(N)
+        task, N, E, cfg = self.task, self.config.N, self.config.E, self.config.bo
+        bo = BayesianOptimizer(
+            dim=N,
+            length_scale=cfg.length_scale,
+            noise_variance=cfg.noise_variance,
+            prior_scale=cfg.prior_scale,
+            num_candidates=cfg.num_candidates,
+            num_starts=cfg.num_starts,
+        )
 
         self.ranked: dict[str, tuple[str, float]] = {}
-        B_hist = torch.zeros(0, N, dtype=torch.float64)
-        L_all_hist = torch.zeros(0, 0, dtype=torch.float64)
-        B_valid = torch.zeros(0, N, dtype=torch.float64)
-        y_valid = torch.zeros(0, dtype=torch.float64)
-        m0_valid = torch.zeros(0, dtype=torch.float64)
-        L_valid = torch.zeros(0, 0, dtype=torch.float64)
-        echo_count = 0
+        init_objective_evaluations = 0
+        seed_sp = None if self.config.use_default_sampling_params else RAW_SAMPLING_PARAMS
         t_start = time.time()
 
+        # Seed N * E distinct finite responses before entering the BO loop.
+        while len(self.ranked) < N * E:
+            need = N * E - len(self.ranked)
+            seed_prompts = [task.prompt()] * need
+            responses = self.pipeline.generate(seed_prompts, sampling_params=seed_sp)
+            raw_rewards = [float(r) for r in task.evaluate(responses)]
+            self.update_ranked(responses, raw_rewards)
+            init_objective_evaluations += need
+
+            for idx, (resp, rew, p) in enumerate(zip(responses, raw_rewards, seed_prompts)):
+                self.response_table.add_data(idx, p, resp, rew, init_objective_evaluations)
+            self.log_rewards(
+                objective_evaluations=init_objective_evaluations,
+                rewards=torch.tensor(raw_rewards, dtype=torch.float64),
+                extra={"unique-responses": len(self.ranked)},
+            )
+            print(
+                f"[init | eval {init_objective_evaluations:4d}] uniq={len(self.ranked)}/{N * E} "
+                f"best={self.log_best_so_far_rewards:8.4f} ({time.time() - t_start:.1f}s)",
+                flush=True,
+            )
+
+        active_signature = None
+        echo_count = 0
+
         for step in range(self.config.L):
-            objective_evaluations = (step + 1) * M
+            objective_evaluations = init_objective_evaluations + step + 1
+            prompts, prior_rewards, parents, signature = self.build_prompts()
+            if signature != active_signature:
+                active_signature = signature
+                r_tilde, prior_mean, prior_std = normalize_prior(prior_rewards)
+                bo.reset(prior=r_tilde)
 
-            if len(self.ranked) < N:
-                # Seed distinct responses from the unconditioned task prompt until N distinct responses exist.
-                seed_prompts = [task.prompt()] * M
-                seed_sampling_params = None if self.config.use_default_sampling_params else RAW_SAMPLING_PARAMS
-                responses = self.pipeline.generate(seed_prompts, sampling_params=seed_sampling_params)
-                raw_rewards = [float(r) for r in task.evaluate(responses)]
-                self.update_ranked(responses, raw_rewards)
+            beta = bo.propose()
+            w = beta_to_weights(beta)
+            response = self.pipeline.group_generate([prompts], [w.tolist()], mode="product")[0]
+            raw_reward = float(task.evaluate([response])[0])
 
-                for idx, (resp, rew, p) in enumerate(zip(responses, raw_rewards, seed_prompts)):
-                    self.response_table.add_data(idx, p, resp, rew, objective_evaluations)
+            key = response.strip()
+            is_echo = (not key) or (key in parents)
+            echo_count += int(is_echo)
+            bo_reward = -math.inf if is_echo else raw_reward
+            y = max(-3.0, (bo_reward - prior_mean) / prior_std) if math.isfinite(bo_reward) else -3.0
 
-                extra = {
+            bo.observe(beta, y)
+            self.update_ranked([response], [raw_reward])
+
+            self.response_table.add_data(0, None, response, raw_reward, objective_evaluations)
+            self.weight_table.add_data(step, beta.tolist(), w.tolist(), raw_reward, bo_reward, is_echo, objective_evaluations)
+            self.log_rewards(
+                objective_evaluations=objective_evaluations,
+                rewards=torch.tensor([raw_reward], dtype=torch.float64),
+                extra={
                     "step": step,
                     "unique-responses": len(self.ranked),
-                    "echo-ratio": echo_count / objective_evaluations,
-                }
-                self.log_rewards(
-                    objective_evaluations=objective_evaluations,
-                    rewards=torch.tensor(raw_rewards, dtype=torch.float64),
-                    extra=extra,
-                )
-            else:
-                top_items = self.top_responses()
-                top_rewards = [y for _, y in top_items]
-                parents = {r.strip() for r, _ in top_items}
-                r_tilde, pool_mean, pool_std = pool_reward_stats(top_rewards)
-
-                betas = self.propose_betas(B_hist, L_all_hist, B_valid, y_valid, m0_valid, L_valid, r_tilde, length_scale)
-                prompts = self.group_prompts(top_items)
-                all_prompts = [prompts] * len(betas)
-                all_weights = [beta_to_weights(beta.view(N // self.config.E, self.config.E).mean(dim=1)).tolist() for beta in betas]
-
-                responses = self.pipeline.group_generate(all_prompts, all_weights, mode="product")
-                raw_rewards = [float(r) for r in task.evaluate(responses)]
-
-                # Engineering echo filter (decoupled from BO math): echoes of current top-N parents are invalid (-inf).
-                B_new = torch.stack(betas)
-                valid_betas, valid_y_tildes, valid_m0s = [], [], []
-                for idx, (beta, w_list, resp, raw_rew) in enumerate(zip(betas, all_weights, responses, raw_rewards)):
-                    key = resp.strip()
-                    is_echo = (not key) or (key in parents)
-                    if is_echo:
-                        echo_count += 1
-                    bo_rew = -math.inf if is_echo else raw_rew
-                    y_tilde = max(-5.0, (bo_rew - pool_mean) / pool_std) if math.isfinite(bo_rew) else -math.inf
-                    m0 = float(cfg.prior_scale * (beta @ r_tilde) / N)
-                    if math.isfinite(y_tilde):
-                        valid_betas.append(beta)
-                        valid_y_tildes.append(y_tilde)
-                        valid_m0s.append(m0)
-                    self.response_table.add_data(idx, None, resp, raw_rew, objective_evaluations)
-                    self.weight_table.add_data(
-                        step, idx, beta.tolist(), w_list, raw_rew, bo_rew, is_echo, objective_evaluations
-                    )
-
-                # Exact incremental Cholesky updates for full-history GP.
-                K_all_old_new = kernel(B_hist, B_new, length_scale) if len(B_hist) > 0 else torch.zeros(0, len(B_new), dtype=torch.float64)
-                K_all_new_new = kernel(B_new, B_new, length_scale) + cfg.noise_variance * torch.eye(len(B_new), dtype=torch.float64)
-                L_all_hist = cholesky_append(L_all_hist, K_all_old_new, K_all_new_new)
-                B_hist = torch.cat([B_hist, B_new], dim=0)
-
-                if valid_betas:
-                    B_v_new = torch.stack(valid_betas)
-                    K_v_old_new = kernel(B_valid, B_v_new, length_scale) if len(B_valid) > 0 else torch.zeros(0, len(B_v_new), dtype=torch.float64)
-                    K_v_new_new = kernel(B_v_new, B_v_new, length_scale) + cfg.noise_variance * torch.eye(len(B_v_new), dtype=torch.float64)
-                    L_valid = cholesky_append(L_valid, K_v_old_new, K_v_new_new)
-                    B_valid = torch.cat([B_valid, B_v_new], dim=0)
-                    y_valid = torch.cat([y_valid, torch.tensor(valid_y_tildes, dtype=torch.float64)], dim=0)
-                    m0_valid = torch.cat([m0_valid, torch.tensor(valid_m0s, dtype=torch.float64)], dim=0)
-
-                # Always update archive with all novel finite responses so next step takes the new top-N.
-                self.update_ranked(responses, raw_rewards)
-
-                new_top_rewards = [y for _, y in self.top_responses()]
-                extra = {
-                    "step": step,
-                    "unique-responses": len(self.ranked),
-                    "echo-ratio": echo_count / objective_evaluations,
-                    "pool-reward-best": new_top_rewards[0],
-                    "pool-reward-worst": new_top_rewards[-1],
-                }
-                self.log_rewards(
-                    objective_evaluations=objective_evaluations,
-                    rewards=torch.tensor(raw_rewards, dtype=torch.float64),
-                    extra=extra,
-                )
-
+                    "echo-ratio": echo_count / (step + 1),
+                    "pool-reward-best": prior_rewards[0],
+                    "pool-reward-worst": prior_rewards[-1],
+                    "gp-size": len(bo.X),
+                },
+            )
             if (step + 1) % self.config.log_table_every == 0 or (step + 1) == self.config.L:
-                self.flush_tables(objective_evaluations)
+                wandb.log({"objective-evaluations": objective_evaluations, "responses": self.response_table, "weights": self.weight_table})
 
             elapsed = time.time() - t_start
-            finite_batch = [r for r in raw_rewards if math.isfinite(r)]
-            batch_best = max(finite_batch) if finite_batch else -math.inf
             print(
-                f"[step {step + 1:3d}/{self.config.L} | eval {objective_evaluations:4d}/{self.config.L * M}] "
-                f"batch_best={batch_best:7.4f} best={self.log_best_so_far_rewards:7.4f} "
-                f"uniq={len(self.ranked):4d} echoes={echo_count:3d} "
+                f"[step {step + 1:4d}/{self.config.L} | eval {objective_evaluations:5d}] "
+                f"rew={raw_reward:8.4f} best={self.log_best_so_far_rewards:8.4f} "
+                f"gp={len(bo.X):3d} uniq={len(self.ranked):4d} echoes={echo_count:3d} "
                 f"({elapsed:.1f}s, {elapsed / objective_evaluations:.2f}s/eval)",
                 flush=True,
             )
@@ -445,7 +318,7 @@ if __name__ == "__main__":
     config_flags.DEFINE_config_file(
         "config",
         "config/bo-sequential-beta.py",
-        "Single-loop Bayesian optimization over response-level beta with i.i.d. random prompt groupings.",
+        "Single-loop sequential Bayesian optimization over prompt-level beta.",
     )
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)
