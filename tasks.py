@@ -972,11 +972,11 @@ class CrystalStructurePrediction:
     composition or unit-cell pattern. [ours] REPRODUCTION_SIZE is 1 instead of MatLLMSearch's 5, and its seed loader's
     filter of 3 to 6 elements, which leaves binary compounds without seeds, is not applied.
 
-    A response's structure is the first one MatLLMSearch's StructureGenerator keeps from it whose composition is exactly
-    COMPOUND, as matches_composition requires: a "poscar" JSON string, its escapes undone, its element and count lines
-    rebuilt from its coordinate lines' elements, parsed by pymatgen, with at least one atom, a volume below 30 Å³ per
-    atom and a 3D periodic lattice. [ours] MatLLMSearch keeps every such structure, and those of other elements in
-    COMPOUND's unit-cell pattern too.
+    A response's structure is the first one MatLLMSearch's StructureGenerator keeps from it whose composition matches
+    COMPOUND or its unit-cell pattern, as matches_composition or matches_unit_cell_pattern requires: a "poscar" JSON
+    string, its escapes undone, its element and count lines rebuilt from its coordinate lines' elements, parsed by
+    pymatgen, with at least one atom, a volume below 30 Å³ per atom and a 3D periodic lattice. [ours] MatLLMSearch
+    keeps every such structure.
 
     A structure is scored by MatLLMSearch's own MaterialsOracle, constructed as its CSP mode constructs it, on the first
     visible GPU: its StabilityCalculator relaxes the structure with CHGNet 0.3.0, graph cutoffs of 6 Å for atoms and
@@ -1159,9 +1159,16 @@ class CrystalStructurePrediction:
 
     def parse_structure(self, response: str) -> Structure | None:
         """The first structure MatLLMSearch's StructureGenerator._parse_single_response keeps from the response whose
-        composition is exactly COMPOUND; None without one."""
+        composition matches COMPOUND or its unit-cell pattern; None without one."""
         structures = self.structure_generator._parse_single_response(response)
-        return next((structure for structure in structures if self.data_loader.matches_composition(structure.composition, self.composition)), None)
+        return next(
+            (
+                structure for structure in structures
+                if self.data_loader.matches_composition(structure.composition, self.composition)
+                or self.data_loader.matches_unit_cell_pattern(structure.composition, self.composition)
+            ),
+            None,
+        )
 
     def evaluate(self, responses: list[str]) -> list[float]:
         """Evaluates the responses with evaluate_one, concurrency at a time, blocking until all are done.
