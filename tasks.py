@@ -29,7 +29,7 @@ import shapely
 import torch
 import trimesh
 from baselines.problems.problem_utils import PROBLEMS_DIR, ProblemConfig
-from llmsr import code_manipulation, config as llmsr_config, evaluator as llmsr_evaluator, sampler as llmsr_sampler
+from llmsr import code_manipulation, evaluator as llmsr_evaluator
 from pymatgen.core import Composition, Structure
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -85,24 +85,30 @@ class Aerodynamic:
     surface. The reward is -C_d over the car's frontal reference area.
     """
 
-    PROMPT_TEMPLATE = inspect.cleandoc("""
+    INSTRUCTION = inspect.cleandoc("""
         Design a car with the lowest possible drag coefficient, evaluated with {simulation}.
 
         Write a Blender Python script using bpy to build the car, including its wheels, in metres.
         Place its length along x, its front facing -x, and its front axle at x = 0.
         The scene is exported to STL, centered along y and placed on the ground before simulation.
         The metric is the drag coefficient C_d; lower is better.
-
-        Write the script within a ```python block.
     """)
-    SIMULATION = None  # Named in PROMPT_TEMPLATE, e.g. "OpenFOAM".
+    SIMULATION = None  # Named in INSTRUCTION, e.g. "OpenFOAM".
+    PROMPT_TEMPLATE = inspect.cleandoc("""
+        {instruction}
+
+        Analyze the problem and describe your approach.
+        Then provide your final solution in exactly one Python code block without comments or docstrings.
+    """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
-        Here are some example solutions from previous attempts, please improve on them:
+
+        Here are some candidate results from previous attempts:
 
         {item}
 
-        Please now provide your new, better solution.
+        Analyze the problem and the previous attempts, and describe your proposed improvement.
+        Then provide your final solution in exactly one Python code block without comments or docstrings.
     """)
     IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
         # Solution {index}:
@@ -111,17 +117,7 @@ class Aerodynamic:
         ```
         This solution, solution {index}, got a drag coefficient C_d of {metric}.
     """)
-    REFERENCE_PROMPT_TEMPLATE = inspect.cleandoc("""
-        {instruction}
-        Here is an example solution from previous attempts, please improve on it:
-
-        ```python
-        {code}
-        ```
-
-        Please now provide your new, better solution.
-    """)
-    CODE_BLOCK = re.compile(r"```(?:python)?\n?(.*?)```", re.DOTALL)
+    CODE_BLOCK = re.compile(r"```python\n?(.*?)```", re.DOTALL)
 
     BLENDER_SCRIPT = inspect.cleandoc("""
         import runpy
@@ -138,10 +134,11 @@ class Aerodynamic:
             concurrency: int, cars simulated at once
         """
         self.concurrency = concurrency
+        self.instruction = self.INSTRUCTION.format(simulation=self.SIMULATION)
 
     def prompt(self) -> str:
-        """Returns the instruction for the first generation."""
-        return self.PROMPT_TEMPLATE.format(simulation=self.SIMULATION)
+        """Returns the prompt for the first generation."""
+        return self.PROMPT_TEMPLATE.format(instruction=self.instruction)
 
     def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Returns the instruction with previous solutions and their drag coefficients.
@@ -156,18 +153,7 @@ class Aerodynamic:
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
             in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, code=self.extract_code(response)))
-        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
-
-    def prompt_with_response(self, response: str) -> str:
-        """Returns the instruction with one previous solution, without its drag coefficient.
-
-        Args:
-            response: Response containing a script.
-
-        Returns:
-            One prompt requesting an improved solution.
-        """
-        return self.REFERENCE_PROMPT_TEMPLATE.format(instruction=self.prompt(), code=self.extract_code(response))
+        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
     def extract_code(self, response: str) -> str | None:
         """Returns the last code block stripped of its python tag, dedented, or None without code."""
@@ -485,7 +471,7 @@ class ScsTask:
     conditioned sampling (SCS), followed by solutions from previous attempts for SCS's later generations. There is no
     seed program.
 
-    A response's code is its longest code block. The problem's evaluator runs the code's function in a fresh subprocess
+    A response's code is its last Python block. The problem's evaluator runs the code's function in a fresh subprocess
     killed after MAX_EXECUTION_TIME, concurrency at a time, and validates what it returns. The metric is the
     problem's config's conf_metric_name; the reward is reward_sign * metric, so a higher reward is better whether the
     problem maximises or minimises its metric.
@@ -500,14 +486,22 @@ class ScsTask:
 
     PROBLEM_NAME = None  # The problem's directory under PROBLEMS_DIR, e.g. "short/geometry/pack_circ26".
     MAX_EXECUTION_TIME = 60.0
-    CODE_BLOCK = re.compile(r"```(?:python)?\n?(.*?)```", re.DOTALL)
+    CODE_BLOCK = re.compile(r"```python\n?(.*?)```", re.DOTALL)
+    PROMPT_TEMPLATE = inspect.cleandoc("""
+        {instruction}
+
+        Analyze the problem and describe your approach.
+        Then provide your final solution in exactly one Python code block without comments or docstrings.
+    """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
-        Here are some example solutions from previous attempts, please improve on them:
+
+        Here are some candidate results from previous attempts:
 
         {item}
 
-        Please now provide your new, better solution.
+        Analyze the problem and the previous attempts, and describe your proposed improvement.
+        Then provide your final solution in exactly one Python code block without comments or docstrings.
     """)
     IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
         # Solution {index}:
@@ -515,16 +509,6 @@ class ScsTask:
         {code}
         ```
         This solution, solution {index}, got a {metric_name} of {metric}.
-    """)
-    REFERENCE_PROMPT_TEMPLATE = inspect.cleandoc("""
-        {instruction}
-        Here is an example solution from previous attempts, please improve on it:
-
-        ```python
-        {code}
-        ```
-
-        Please now provide your new, better solution.
     """)
 
     def __init__(self, concurrency: int):
@@ -538,12 +522,12 @@ class ScsTask:
         self.problem = getattr(importlib.import_module(f"{module_name}.problem"), config["problem_class"])(config)
         self.evaluator = getattr(importlib.import_module(f"{module_name}.evaluator"), config["evaluator_class"])(config)
         self.problem.params["max_execution_time"] = self.MAX_EXECUTION_TIME
-        self.instruction = self.problem.generate_instruction()
+        self.instruction = self.problem.generate_instruction().replace("Please only supply the code for", "In the block, define only")
         self.reward_sign = -1 if config.get("lower_is_better", True) else 1
 
     def prompt(self) -> str:
-        """The instruction alone, the prompt of IID random sampling and of SCS's first generation."""
-        return self.instruction
+        """Returns the prompt for IID sampling and the first SCS generation."""
+        return self.PROMPT_TEMPLATE.format(instruction=self.instruction)
 
     def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's code as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
@@ -562,17 +546,6 @@ class ScsTask:
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
             in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=self.reward_sign * reward, code=self.extract_code(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))  # The paper leaves two blank lines between solutions.
-
-    def prompt_with_response(self, response: str) -> str:
-        """One response's code as a reference of REFERENCE_PROMPT_TEMPLATE, without its reward.
-
-        Args:
-            response: str, holding code
-
-        Returns:
-            str
-        """
-        return self.REFERENCE_PROMPT_TEMPLATE.format(instruction=self.instruction, code=self.extract_code(response))
 
     def extract_code(self, response: str) -> str | None:
         """The response's last code block, its python tag dropped, dedented, stripped; None without one."""
@@ -677,14 +650,6 @@ class Story:
         {story}
         This solution, solution {index}, got a reward model score of {metric}.
     """)
-    REFERENCE_PROMPT_TEMPLATE = inspect.cleandoc("""
-        {instruction}
-        Here is an example solution from previous attempts, please improve on it:
-
-        {story}
-
-        Please now provide your new, better solution.
-    """)
 
     def __init__(self, concurrency: int):
         """Loads REWARD_MODEL_NAME on the first visible GPU.
@@ -715,17 +680,6 @@ class Story:
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
             in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=reward, story=self.extract_story(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
-
-    def prompt_with_response(self, response: str) -> str:
-        """One response's story as a reference of REFERENCE_PROMPT_TEMPLATE, without its reward.
-
-        Args:
-            response: str, nonempty after stripping
-
-        Returns:
-            str
-        """
-        return self.REFERENCE_PROMPT_TEMPLATE.format(instruction=self.prompt(), story=self.extract_story(response))
 
     def extract_story(self, response: str) -> str | None:
         """The response, stripped; None when it is empty."""
@@ -786,20 +740,26 @@ class Docking:
     EXHAUSTIVENESS = 8
     N_POSES = 10
     SEED = 1
-    PROMPT_TEMPLATE = inspect.cleandoc("""
+    INSTRUCTION = inspect.cleandoc("""
         Propose a molecule that binds {protein} as strongly as possible.
 
         The metric is the AutoDock Vina docking score in kcal/mol; lower (more negative) is better.
+    """)
+    PROMPT_TEMPLATE = inspect.cleandoc("""
+        {instruction}
 
-        Write the molecule's SMILES within a ```smiles block.
+        Analyze the problem and describe your approach.
+        Then provide your final molecule in exactly one SMILES code block containing only its SMILES string.
     """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
-        Here are some example solutions from previous attempts, please improve on them:
+
+        Here are some candidate results from previous attempts:
 
         {item}
 
-        Please now provide your new, better solution.
+        Analyze the problem and the previous attempts, and describe your proposed improvement.
+        Then provide your final molecule in exactly one SMILES code block containing only its SMILES string.
     """)
     IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
         # Solution {index}:
@@ -808,17 +768,7 @@ class Docking:
         ```
         This solution, solution {index}, got a Vina score of {metric}.
     """)
-    REFERENCE_PROMPT_TEMPLATE = inspect.cleandoc("""
-        {instruction}
-        Here is an example solution from previous attempts, please improve on it:
-
-        ```smiles
-        {molecule}
-        ```
-
-        Please now provide your new, better solution.
-    """)
-    MOLECULE_BLOCK = re.compile(r"```(?:smiles)?\n?(.*?)```", re.DOTALL)
+    MOLECULE_BLOCK = re.compile(r"```smiles\n?(.*?)```", re.DOTALL)
 
     def __init__(self, concurrency: int):
         """Loads TDC's receptor and creates a pool whose workers start on evaluation.
@@ -827,6 +777,7 @@ class Docking:
             concurrency: Maximum simultaneous molecules, each docking on N_CPUS CPUs.
         """
         self.concurrency = concurrency
+        self.instruction = self.INSTRUCTION.format(protein=self.PROTEIN)
         self.box = self.tdc.metadata.docking_target_info[self.PDB_ID]
         self.tdc.utils.receptor_load(self.PDB_ID, path=self.RECEPTOR_DIR)
         self.receptor = os.path.join(self.RECEPTOR_DIR, f"{self.PDB_ID}.pdbqt")
@@ -847,7 +798,7 @@ class Docking:
 
     def prompt(self) -> str:
         """PROMPT_TEMPLATE, the prompt of SCS's first generation."""
-        return self.PROMPT_TEMPLATE.format(protein=self.PROTEIN)
+        return self.PROMPT_TEMPLATE.format(instruction=self.instruction)
 
     def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's molecule as a reference of one IN_CONTEXT_PROMPT_TEMPLATE, each by
@@ -864,18 +815,7 @@ class Docking:
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
             in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, molecule=self.extract_molecule(response)))
-        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
-
-    def prompt_with_response(self, response: str) -> str:
-        """One response's molecule as a reference of REFERENCE_PROMPT_TEMPLATE, without its reward.
-
-        Args:
-            response: str, holding a code block
-
-        Returns:
-            str
-        """
-        return self.REFERENCE_PROMPT_TEMPLATE.format(instruction=self.prompt(), molecule=self.extract_molecule(response))
+        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
     def extract_molecule(self, response: str) -> str | None:
         """Returns canonical SMILES from the last code block, or None for missing or invalid molecules.
@@ -1139,17 +1079,6 @@ class CrystalStructurePrediction:
         ranked = sorted(zip(rewards, responses), key=lambda item: item[0], reverse=True)
         return self.prompt_with_references([self.parse_structure(response) for _, response in ranked])
 
-    def prompt_with_response(self, response: str) -> str:
-        """prompt_with_references of one response's structure, without its reward.
-
-        Args:
-            response: str, holding a valid structure
-
-        Returns:
-            str
-        """
-        return self.prompt_with_references([self.parse_structure(response)])
-
     def prompt_with_references(self, structures: list[Structure]) -> str:
         """PROMPT_PATTERN_CSP for COMPOUND and REPRODUCTION_SIZE, with the structures for reference in the JSON that
         MatLLMSearch's StructureGenerator._structures_to_json writes: each one's reduced formula and its
@@ -1277,10 +1206,10 @@ class AnalogueCircuit:
         "gbw": ("GBW", "MHz", "the gain-bandwidth product (GBW) in MHz, with a 10 pF load capacitor at Vout"),
         "fom": ("FoM", "MHz·pF/mW", "the figure of merit FoM = GBW (MHz) × load (pF) / power (mW), with a 100 pF load capacitor at Vout"),
     }
-    PROMPT_TEMPLATE = inspect.cleandoc("""
+    INSTRUCTION = inspect.cleandoc("""
         Design {task}.
 
-        Write its netlist as PySpice code in a single ```python block defining `circuit` only (do not run any simulation), starting as follows:
+        Define only `circuit` in PySpice without running a simulation. Start with this setup.
         ```python
         from PySpice.Spice.Netlist import Circuit
         from model import nmos_params, pmos_params  # 45 nm MOSFETs, threshold voltage 0.22 V
@@ -1298,13 +1227,21 @@ class AnalogueCircuit:
         The output node is Vout. The inputs' DC voltage is then set for Vout near 0.6 V.
         The metric is {description}; higher is better.
     """)
+    PROMPT_TEMPLATE = inspect.cleandoc("""
+        {instruction}
+
+        Analyze the problem and describe your approach.
+        Then provide your final solution in exactly one Python code block without comments or docstrings.
+    """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
-        Here are some example solutions from previous attempts, please improve on them:
+
+        Here are some candidate results from previous attempts:
 
         {item}
 
-        Please now provide your new, better solution.
+        Analyze the problem and the previous attempts, and describe your proposed improvement.
+        Then provide your final solution in exactly one Python code block without comments or docstrings.
     """)
     IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
         # Solution {index}:
@@ -1313,17 +1250,7 @@ class AnalogueCircuit:
         ```
         This solution, solution {index}, got a {metric_name} of {metric} {unit}.
     """)
-    REFERENCE_PROMPT_TEMPLATE = inspect.cleandoc("""
-        {instruction}
-        Here is an example solution from previous attempts, please improve on it:
-
-        ```python
-        {code}
-        ```
-
-        Please now provide your new, better solution.
-    """)
-    CODE_BLOCK = re.compile(r"```(?:python)?\n?(.*?)```", re.DOTALL)
+    CODE_BLOCK = re.compile(r"```python\n?(.*?)```", re.DOTALL)
     EVALUATE_PYTHON = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pixi/envs/analogcoder/bin/python")
     EVALUATE_SCRIPT = inspect.cleandoc("""
         import collections
@@ -1421,11 +1348,11 @@ class AnalogueCircuit:
             row = next(row for row in csv.DictReader(f, delimiter="\t") if int(row["Id"]) == self.TASK_ID)
         task = row["Circuit"].lower()
         self.target = "gain" if "voltage gain" in task else "fom" if "gbw/power" in task else "gbw" if "gbw" in task else "fom"
-        self.instruction = self.PROMPT_TEMPLATE.format(task=row["Circuit"], description=self.METRICS[self.target][2])
+        self.instruction = self.INSTRUCTION.format(task=row["Circuit"], description=self.METRICS[self.target][2])
 
     def prompt(self) -> str:
-        """The instruction alone, the prompt of SCS's first generation."""
-        return self.instruction
+        """Returns the prompt for the first generation."""
+        return self.PROMPT_TEMPLATE.format(instruction=self.instruction)
 
     def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's netlist as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
@@ -1443,17 +1370,6 @@ class AnalogueCircuit:
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
             in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=reward, unit=unit, code=self.extract_code(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
-
-    def prompt_with_response(self, response: str) -> str:
-        """One response's netlist as a reference of REFERENCE_PROMPT_TEMPLATE, without its reward.
-
-        Args:
-            response: str, holding a netlist
-
-        Returns:
-            str
-        """
-        return self.REFERENCE_PROMPT_TEMPLATE.format(instruction=self.instruction, code=self.extract_code(response))
 
     def extract_code(self, response: str) -> str | None:
         """The response's last code block, its python tag dropped, dedented, stripped; None without one."""
@@ -1552,20 +1468,28 @@ class SymbolicRegression:
     PROBLEM_NAME = None  # Subdirectory/spec stem under LLMSR_DIR, e.g. "oscillator1".
     LLMSR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "packages/LLM-SR")
     TIMEOUT = 30.0
-    PROMPT_TEMPLATE = inspect.cleandoc("""
+    INSTRUCTION = inspect.cleandoc("""
         You are a helpful assistant tasked with discovering mathematical function structures for scientific systems. Complete the 'equation' function below, considering the physical meaning and relationships of inputs.
 
         ```python
         {program}
         ```
     """)
+    PROMPT_TEMPLATE = inspect.cleandoc("""
+        {instruction}
+
+        Analyze the problem and describe your approach.
+        Then provide your final solution in exactly one Python code block without comments or docstrings.
+    """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
-        Here are some example solutions from previous attempts, please improve on them:
+
+        Here are some candidate results from previous attempts:
 
         {item}
 
-        Please now provide your new, better solution.
+        Analyze the problem and the previous attempts, and describe your proposed improvement.
+        Then provide your final solution in exactly one Python code block without comments or docstrings.
     """)
     IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
         # Solution {index}:
@@ -1574,17 +1498,7 @@ class SymbolicRegression:
         ```
         This solution, solution {index}, got an MSE of {metric}.
     """)
-    REFERENCE_PROMPT_TEMPLATE = inspect.cleandoc("""
-        {instruction}
-        Here is an example solution from previous attempts, please improve on it:
-
-        ```python
-        {code}
-        ```
-
-        Please now provide your new, better solution.
-    """)
-    CODE_BLOCK = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+    CODE_BLOCK = re.compile(r"```python\n?(.*?)```", re.DOTALL)
     EVALUATE_SCRIPT = inspect.cleandoc("""
         import json
         import sys
@@ -1623,11 +1537,11 @@ class SymbolicRegression:
         self.data_path = os.path.join(self.LLMSR_DIR, "data", self.PROBLEM_NAME, "train.csv")
         evolve_function = self.template.get_function(self.function_to_evolve)
         seed_program = str(dataclasses.replace(self.template, functions=[evolve_function])).strip()
-        self.instruction = self.PROMPT_TEMPLATE.format(program=seed_program)
+        self.instruction = self.INSTRUCTION.format(program=seed_program)
 
     def prompt(self) -> str:
-        """The instruction alone, the prompt of SCS's first generation."""
-        return self.instruction
+        """Returns the prompt for the first generation."""
+        return self.PROMPT_TEMPLATE.format(instruction=self.instruction)
 
     def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's code as a solution of one IN_CONTEXT_PROMPT_TEMPLATE with its MSE.
@@ -1642,35 +1556,12 @@ class SymbolicRegression:
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
             in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, code=self.extract_code(response)))
-        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
-
-    def prompt_with_response(self, response: str) -> str:
-        """One response's code as a reference of REFERENCE_PROMPT_TEMPLATE, without its MSE.
-
-        Args:
-            response: str, holding code
-
-        Returns:
-            str
-        """
-        return self.REFERENCE_PROMPT_TEMPLATE.format(instruction=self.prompt(), code=self.extract_code(response))
+        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
     def extract_code(self, response: str) -> str | None:
-        """Extracts candidate code from the last code block, valid Python response, or LLM-SR completion."""
+        """Returns the last code block stripped of its python tag, dedented, or None without code."""
         codes = self.CODE_BLOCK.findall(response)
-        if codes:
-            return textwrap.dedent(codes[-1]).strip() or None
-        if not response.strip():
-            return None
-        dedented = textwrap.dedent(response).strip()
-        try:
-            module = ast.parse(dedented)
-        except SyntaxError:
-            body = llmsr_evaluator._trim_function_body(llmsr_sampler._extract_body(response, llmsr_config.Config(use_api=True)))
-            return body.rstrip() if body.strip() else None
-        if any(isinstance(node, (ast.FunctionDef, ast.Return, ast.Assign)) for node in module.body):
-            return dedented
-        return None
+        return (textwrap.dedent(codes[-1]).strip() or None) if codes else None
 
     def build_program(self, code: str) -> str | None:
         """Splices the candidate's equation body into template; None when empty or calling an ancestor.

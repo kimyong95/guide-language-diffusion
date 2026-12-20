@@ -2,11 +2,11 @@ from typing import List, Union
 import collections
 from functools import wraps
 import inspect
+import logging
+import time
 from typing import List, Union
 import einops
 import torch
-from accelerate.utils import gather_object
-from accelerate.utils import gather as all_gather   # aliased: this file exports a gather of its own
 
 
 def concat(data: Union[List[torch.Tensor], List[List]]):
@@ -63,6 +63,8 @@ def gather(data):
     Returns:
         (N, ...) tensor, or a length-N list; process-major, N = sum of the per-process counts
     """
+    from accelerate.utils import gather_object
+    from accelerate.utils import gather as all_gather   # aliased: this file exports a gather of its own
     if not isinstance(data, torch.Tensor):
         return gather_object(data)
 
@@ -82,6 +84,7 @@ def ungather(gathered, local_len, process_index):
         local_len (int): items this process put in
         process_index (int): this process
     """
+    from accelerate.utils import gather_object
     sizes = gather_object([local_len])
     start = sum(sizes[:process_index])
     return gathered[start:start + local_len]
@@ -136,6 +139,29 @@ def func_cache(max_size: int = 1024):
 
             # 6. Reconstruct the full batch tensor output
             return torch.stack(results) if isinstance(results[0], torch.Tensor) else results
+
+        return wrapper
+    return decorator
+
+
+def retry(exceptions, attempts: int = 5, delay: float = 30.0):
+    """A decorator to call a function again when it raises one of exceptions, raising the last attempt's.
+
+    Args:
+        exceptions: exception class, or tuple of them, to retry on; others are raised at once
+        attempts: int, calls in total, at least 1
+        delay: float, seconds between calls
+    """
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            for attempt in range(1, attempts):
+                try:
+                    return func(*args, **kwargs)
+                except exceptions as error:
+                    logging.warning("%s failed, attempt %d of %d: %s", func.__name__, attempt, attempts, error)
+                    time.sleep(delay)
+            return func(*args, **kwargs)
 
         return wrapper
     return decorator

@@ -1,9 +1,9 @@
 """Generation with SGLang, tensor parallel over every visible GPU, from text prompts under the model's chat template.
 
-generate samples one response per prompt. group_generate samples one response per group of prompts, one request per
-prompt, through extend_sglang: each token is drawn from the group's sum mixture or product over its requests and
-given to all of them, so they advance and stop together. Both sample under the model's SAMPLING_PARAMS of its mode,
-thinking or instruct. log_probs scores responses after prompts.
+generate samples one response per prompt under the model's SAMPLING_PARAMS of its mode, thinking or instruct.
+group_generate generates one response per group of prompts, one request per prompt, through sglang_extend: each token is
+the most likely under the power mean of the group's requests and given to all of them, so they advance and stop together.
+log_probs scores responses after prompts.
 
 SGLang holds its KV cache only while generating, released through torch_memory_saver between generations, so that the
 task's evaluation has that GPU memory.
@@ -17,7 +17,7 @@ import torch
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.utils.common import get_device_sm
 
-from extend_sglang import GroupEngine, GroupLogitProcessor
+from sglang_extend import GroupEngine, GroupLogitProcessor
 
 QUANT_MODELS = {
     "qwen-coder-next": {
@@ -217,33 +217,26 @@ class Pipeline:
         log_P = [sum(logprob for logprob, _, _ in output["meta_info"]["input_token_logprobs"][1:]) for output in outputs]
         return torch.tensor(log_P, dtype=torch.float64).view(len(prompts), len(responses))
 
-    def group_generate(self, all_prompts, all_weights, mode, all_sampling_params=None):
-        """Samples one response per group of prompts, each token from GroupLogitProcessor's sum mixture or product of
-        the group's prompts under the pipeline's sampling_params, each response of max_new_tokens at most.
-
-        Over a group of G prompts, p_k is the model's next-token distribution under prompt k after its repetition and
-        presence penalties and before its temperature, and w_k is its weight. The sum mixture is max(0, Σ_k w_k p_k)
-        renormalized, the product Π_k p_k^w_k renormalized; the temperature, top-k, top-p and min-p apply to it as they
-        do in generate, so a group of one prompt of weight 1 samples as generate does.
+    def group_generate(self, all_prompts, all_weights, all_rhos):
+        """Generates one response per group of prompts, each token the most likely under GroupLogitProcessor's power
+        mean (Σ_k w_k p_k^ρ)^(1/ρ) of the group's prompts, each response of max_new_tokens at most.
 
         Args:
             all_prompts: list (B) of list (G_b) of str, each group's prompts
             all_weights: list (B) of list (G_b) of float, each group's prompts' weights w_k
-            mode: str, "sum" or "product"
-            all_sampling_params: list (B) of dict | None, optional per-group SGLang sampling parameters overriding
-                the pipeline's
+            all_rhos: list (B) of float, each group's ρ, 1 for the sum Σ_k w_k p_k and 0 for the product Π_k p_k^w_k
 
         Returns:
             list (B) of str, each response after strip_thinking
         """
         input_ids, sampling_params, group_starts = [], [], []
-        for prompts, weights, group_sampling_params in zip(all_prompts, all_weights, all_sampling_params or [None] * len(all_prompts)):
+        for prompts, weights, rho in zip(all_prompts, all_weights, all_rhos):
             prompt_tokens = self.apply_chat_template(prompts, enable_thinking=self.enable_thinking, reasoning_effort=self.reasoning_effort)
             group_starts.append(len(input_ids))
             input_ids += prompt_tokens
-            custom_params = {"group": uuid.uuid4().hex, "size": len(prompts), "mode": mode}
+            custom_params = {"group": uuid.uuid4().hex, "size": len(prompts), "rho": rho}
             sampling_params += [
-                {**self.sampling_params, **(group_sampling_params or {}), "max_new_tokens": self.max_new_tokens, "custom_params": {**custom_params, "weight": weight}}
+                {"temperature": 0, "max_new_tokens": self.max_new_tokens, "custom_params": {**custom_params, "weight": weight}}
                 for weight in weights
             ]
         with kv_cache(self.engine):

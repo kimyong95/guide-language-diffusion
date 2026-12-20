@@ -10,6 +10,7 @@ import numpy as np
 import torch
 import wandb
 import tasks
+from sglang_client import SGLangClient
 
 
 
@@ -62,20 +63,9 @@ class BaseTrainer:
     def setup_task(self):
         self.task = tasks.get_reward_fn(self.config.task.name, concurrency=self.config.task.concurrency)
 
-    def setup_pipeline(self, **kwargs):
-        """Builds config.model's SGLang pipeline; kwargs go to sglang.Engine."""
-        from pipeline import Pipeline  # Importing SGLang initializes CUDA, so only after setup_mps.
-        cfg = self.config.model
-        self.pipeline = Pipeline(
-            cfg.name,
-            cfg.max_new_tokens,
-            enable_thinking=cfg.enable_thinking,
-            reasoning_effort=cfg.reasoning_effort,
-            seed=self.config.seed,
-            quant=cfg.quant,
-            **kwargs,
-        )
-        self.task.pipeline = self.pipeline
+    def setup_pipeline(self):
+        """Sets up the shared SGLang client."""
+        self.client = SGLangClient(**self.config.model.to_dict())
 
     def log_code(self):
         cwd = os.path.abspath(os.getcwd())
