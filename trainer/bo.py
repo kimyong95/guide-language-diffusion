@@ -1,19 +1,14 @@
-"""Searches config.task.name's responses toward a higher reward by sampling from a power mean of the config.N most recent
-prompts' distributions, with Bayesian optimization of w ∈ R^N, whose softmax is the weights and whose shift sets ρ.
+"""Searches for higher rewards by mixing prompts built from one batch's best distinct examples.
 
-Each of config.L steps evaluates config.M responses and selects up to config.E examples with distinct contexts
-and distinct rewards for the next prompt. The pool holds the config.N most recent prompts.
+The first step samples IID responses. BO uses all nonempty subsets of the latest batch's top K
+examples with distinct contexts and rewards, giving config.N = 2**K - 1 prompts.
 
-- The first config.N steps, which fill the pool, are best-of-n: config.M iid responses to the most recent prompt, or to
-  the task's prompt at first, in one generate call.
-- Every later step fixes the pool and runs a new Bayesian optimization of config.M sequential greedy responses, each
-  from the power mean (Σ_i weights_i p_i^ρ)^(1/ρ) of the pool's distributions, the sum at ρ = 1 and the product at
-  ρ = 0, under the w that maximizes LogEI.
+Each BO step optimizes the weights and ρ of the prompts' power mean for config.M sequential greedy responses.
 
 Run python trainer/bo.py --config config/bo.py with a tag:server worker available.
 """
 
-import collections
+import itertools
 import math
 import sys
 import time
@@ -157,18 +152,18 @@ class BayesianOptimizer:
 class Trainer(BaseTrainer):
 
     def __init__(self, config):
+        K = config.N.bit_length()
+        assert K > 0 and config.N == 2**K - 1, "N must equal 2**K - 1 for a positive integer K"
+        self.K = K
+        self.prompt_groups = [group for size in range(1, K + 1) for group in itertools.combinations(range(K), size)]
         super().__init__(config)
-        self.weight_table = wandb.Table(
-            columns=["l", "m", "weights", "rho", "reward", "objective-evaluations"],
-            log_mode="INCREMENTAL",
-        )
 
     def select_in_contexts(self, dataset: list[tuple[str, float]]) -> list[tuple[str, float]]:
-        """Selects up to E responses with independently unique contexts and rewards."""
+        """Selects up to K responses with independently unique contexts and rewards."""
         selected = []
         contexts, rewards = set(), set()
         for response, reward in sorted(dataset, key=lambda item: item[1], reverse=True):
-            if len(selected) >= self.config.E:
+            if len(selected) >= self.K:
                 break
             if reward in rewards:
                 continue
@@ -179,11 +174,6 @@ class Trainer(BaseTrainer):
             contexts.add(context)
             rewards.add(reward)
         return selected
-
-    def run_best_of_n_step(self, prompt: str) -> tuple[list[str], list[float]]:
-        """Returns config.M iid responses to the prompt and their rewards."""
-        responses = self.client.generate([prompt] * self.config.M)
-        return responses, self.task.evaluate(responses)
 
     def run_bo_step(self, l: int, prompts: list[str]) -> tuple[list[str], list[float]]:
         """Returns config.M sequential greedy responses and their rewards, each from the power mean of the prompts'
@@ -197,40 +187,40 @@ class Trainer(BaseTrainer):
             (reward,) = self.task.evaluate([response])
             bo.observe(w, reward)
             responses.append(response)
-            self.weight_table.add_data(l, m, weights.tolist(), rho.item(), reward, l * self.config.M + m + 1)
+            print(f"[step {l + 1} sample {m + 1}] weights={weights.tolist()} rho={rho.item()} reward={reward}", flush=True)
         return responses, bo.rewards
 
+    def build_bo_prompts(self, examples: list[tuple[str, float]]) -> list[str]:
+        """Builds prompts in order of subset size, then lexicographic rank order."""
+        return [
+            self.task.prompt_with_rewards([examples[i][0] for i in group], [examples[i][1] for i in group])
+            for group in self.prompt_groups
+        ]
+
     def run(self):
-        """Runs config.L steps, each adding the prompt of its best responses to the pool. A step without a response of
-        finite reward adds none."""
-        task, L, M, N = self.task, self.config.L, self.config.M, self.config.N
-        pool = collections.deque(maxlen=N)
+        """Samples one IID batch followed by BO over ranked example subsets."""
+        L, M = self.config.L, self.config.M
+        prompts = [self.task.prompt()] * M
         t_start = time.time()
 
         for l in range(L):
-            if len(pool) < N:
-                mode, extra = "best-of-n", {}
-                prompt = pool[-1] if pool else task.prompt()
-                prompts = [prompt] * M
-                responses, rewards = self.run_best_of_n_step(prompt)
+            if l == 0:
+                responses = self.client.generate(prompts)
+                rewards = self.task.evaluate(responses)
             else:
-                mode, extra = "bo", {"weights": self.weight_table}
-                prompts = [None] * M
-                responses, rewards = self.run_bo_step(l, list(pool))
+                responses, rewards = self.run_bo_step(l, prompts)
 
             dataset = [(response, reward) for response, reward in zip(responses, rewards) if math.isfinite(reward)]
-            if dataset:
-                in_contexts = self.select_in_contexts(dataset)
-                pool.append(task.prompt_with_rewards([response for response, _ in in_contexts], [reward for _, reward in in_contexts]))
 
             objective_evaluations = (l + 1) * M
             rewards = torch.tensor(rewards, dtype=torch.float64)
-            self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards, extra={"step": l, "mode": mode})
-            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses, prompts=prompts, extra=extra)
+            self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards, extra={"step": l})
+            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses, prompts=prompts if l == 0 else [None] * M)
+            prompts = self.build_bo_prompts(self.select_in_contexts(dataset))
 
             elapsed = time.time() - t_start
             print(
-                f"[step {l + 1:3d}/{L} | eval {objective_evaluations:5d}/{L * M} | {mode:9s}] "
+                f"[step {l + 1:3d}/{L} | eval {objective_evaluations:5d}/{L * M}] "
                 f"batch_best={max((reward for _, reward in dataset), default=-math.inf):8.4f} best={self.log_best_so_far_rewards:8.4f} "
                 f"finite={len(dataset):3d}/{M} ({elapsed:.1f}s, {elapsed / objective_evaluations:.2f}s/eval)",
                 flush=True,
@@ -243,7 +233,7 @@ if __name__ == "__main__":
     config_flags.DEFINE_config_file(
         "config",
         "config/bo.py",
-        "Best-of-n steps followed by Bayesian optimization of the power mean of the most recent prompts.",
+        "One IID batch followed by Bayesian optimization over all nonempty ranked example subsets.",
     )
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)

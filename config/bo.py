@@ -10,10 +10,9 @@ def get_config():
     config.task.name = "nonlinear-oscillator-2"
     config.task.concurrency = 64
 
-    config.L = 100  # number of steps, the first N of them best-of-n
+    config.L = 100  # total number of steps
     config.M = 100  # number of new samples per step
-    config.N = 5    # number of most recent prompts in the pool
-    config.E = 3    # number of in-context examples per prompt
+    config.N = 7    # number of prompts, 2**K - 1 for K ranked examples
 
     config.bo = ml_collections.ConfigDict()
     config.bo.noise_variance = 0.0   # observation noise variance
