@@ -152,10 +152,10 @@ class Aerodynamic:
         """
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, code=self.extract_code(response)))
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, code=self.extract_in_context(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
-    def extract_code(self, response: str) -> str | None:
+    def extract_in_context(self, response: str) -> str | None:
         """Returns the last code block stripped of its python tag, dedented, or None without code."""
         codes = self.CODE_BLOCK.findall(response)
         return (textwrap.dedent(codes[-1]).strip() or None) if codes else None
@@ -264,7 +264,7 @@ class OpenFOAM(Aerodynamic):
             Negated C_d averaged over the last AVERAGE_LAST iterations, using the car's frontal reference area;
             -inf without code, for a nonfinite metric or when any step raises, with exceptions printed to stderr.
         """
-        script = self.extract_code(response)
+        script = self.extract_in_context(response)
         if not script:
             return -math.inf
         name = f"openfoam-{uuid.uuid4().hex}"
@@ -434,7 +434,7 @@ class FluidX3D(Aerodynamic):
         Returns:
             -C_d; -inf without code, for a nonfinite C_d or when any step raises, with exceptions printed to stderr.
         """
-        script = self.extract_code(response)
+        script = self.extract_in_context(response)
         if not script:
             return -math.inf
         async with semaphore:
@@ -544,10 +544,10 @@ class ScsTask:
         metric_name = self.problem.config["metric_name"]
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=self.reward_sign * reward, code=self.extract_code(response)))
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=self.reward_sign * reward, code=self.extract_in_context(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))  # The paper leaves two blank lines between solutions.
 
-    def extract_code(self, response: str) -> str | None:
+    def extract_in_context(self, response: str) -> str | None:
         """The response's last code block, its python tag dropped, dedented, stripped; None without one."""
         codes = self.CODE_BLOCK.findall(response)
         return (textwrap.dedent(codes[-1]).strip() or None) if codes else None
@@ -571,7 +571,7 @@ class ScsTask:
             list (N) of float, each response's reward, higher is better; -inf without code or when it fails
         """
         with concurrent.futures.ThreadPoolExecutor(self.concurrency) as executor:
-            return list(executor.map(self.evaluate_one, map(self.extract_code, responses)))
+            return list(executor.map(self.evaluate_one, map(self.extract_in_context, responses)))
 
 
 class CirclePacking(ScsTask):
@@ -678,8 +678,12 @@ class Story:
         """
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=reward, story=self.extract_story(response)))
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=reward, story=self.extract_in_context(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
+
+    def extract_in_context(self, response: str) -> str:
+        """Returns the story verbatim."""
+        return response
 
     def extract_story(self, response: str) -> str | None:
         """The response, stripped; None when it is empty."""
@@ -814,10 +818,10 @@ class Docking:
         """
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, molecule=self.extract_molecule(response)))
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, molecule=self.extract_in_context(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
-    def extract_molecule(self, response: str) -> str | None:
+    def extract_in_context(self, response: str) -> str | None:
         """Returns canonical SMILES from the last code block, or None for missing or invalid molecules.
 
         A SMILES is ASCII, and RDKit's parser logs a byte-sliced window of its input that splits any multi-byte
@@ -879,7 +883,7 @@ class Docking:
             list (N) of float, negated best-pose affinities in kcal/mol, higher is better;
             -inf without a molecule or when it is rejected. System errors propagate.
         """
-        return list(self.executor.map(self.evaluate_one, map(self.extract_molecule, responses)))
+        return list(self.executor.map(self.evaluate_one, map(self.extract_in_context, responses)))
 
 
 class Docking3PBL(Docking):
@@ -1085,6 +1089,11 @@ class CrystalStructurePrediction:
         StructureGenerator._to_poscar_string, keyed by its index."""
         references = {str(i): {"formula": structure.composition.reduced_formula, "poscar": self.structure_generator._to_poscar_string(structure)} for i, structure in enumerate(structures)}
         return self.prompt_template.format(compound=self.COMPOUND, rep_size=self.REPRODUCTION_SIZE, fmt="poscar", input=json.dumps(references, indent=2))
+
+    def extract_in_context(self, response: str) -> str | None:
+        """Returns the POSCAR text shown in the reference prompt."""
+        structure = self.parse_structure(response)
+        return self.structure_generator._to_poscar_string(structure) if structure is not None else None
 
     def parse_structure(self, response: str) -> Structure | None:
         """The first structure MatLLMSearch's StructureGenerator._parse_single_response keeps from the response whose
@@ -1368,10 +1377,10 @@ class AnalogueCircuit:
         metric_name, unit, _ = self.METRICS[self.target]
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=reward, unit=unit, code=self.extract_code(response)))
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=reward, unit=unit, code=self.extract_in_context(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
-    def extract_code(self, response: str) -> str | None:
+    def extract_in_context(self, response: str) -> str | None:
         """The response's last code block, its python tag dropped, dedented, stripped; None without one."""
         codes = self.CODE_BLOCK.findall(response)
         return (textwrap.dedent(codes[-1]).strip() or None) if codes else None
@@ -1404,7 +1413,7 @@ class AnalogueCircuit:
             The objective; -inf without code, for a netlist failing a must-check, a nonfinite objective or when the
             process fails, with exceptions printed to stderr.
         """
-        code = self.extract_code(response)
+        code = self.extract_in_context(response)
         if not code:
             return -math.inf
         env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "PYTHONPATH")}
@@ -1555,10 +1564,10 @@ class SymbolicRegression:
         """
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, code=self.extract_code(response)))
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, code=self.extract_in_context(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
-    def extract_code(self, response: str) -> str | None:
+    def extract_in_context(self, response: str) -> str | None:
         """Returns the last code block stripped of its python tag, dedented, or None without code."""
         codes = self.CODE_BLOCK.findall(response)
         return (textwrap.dedent(codes[-1]).strip() or None) if codes else None
@@ -1615,7 +1624,7 @@ class SymbolicRegression:
         Returns:
             -MSE; -inf without valid code, for nonfinite MSE or when evaluation raises or times out.
         """
-        code = self.extract_code(response)
+        code = self.extract_in_context(response)
         if not code:
             return -math.inf
         try:

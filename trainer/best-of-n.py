@@ -4,7 +4,7 @@ inside SGLang, no training, conditioning each step on the best responses of the 
 The dataset is the responses of finite reward of the latest step that has any, with their rewards, empty at first.
 Every one of config.L steps samples config.M responses under the client's SAMPLING_PARAMS, all M in one generate call,
 and evaluates each once: each to the task's prompt while the dataset is empty, otherwise to its
-prompt_with_rewards of the in-context examples of the config.E highest rewards among the dataset's distinct responses,
+prompt_with_rewards using up to config.E examples with distinct contexts and distinct rewards,
 so every one of a step's config.M responses has the same prompt. A step without a response of finite reward keeps the
 dataset, so the next step selects from it again.
 
@@ -28,20 +28,22 @@ FLAGS = flags.FLAGS
 
 class Trainer(BaseTrainer):
 
-    def select_in_contexts(self, dataset: list) -> list:
-        """The dataset's in-context examples: those of the config.E highest rewards among distinct stripped responses,
-        highest first, each response's highest-rewarded copy. An earlier example comes first on ties.
-
-        Args:
-            dataset: list (D) of (str, float), the responses with their rewards, nonempty
-
-        Returns:
-            list (at most config.E) of (str, float)
-        """
-        ranked = {}
+    def select_in_contexts(self, dataset: list[tuple[str, float]]) -> list[tuple[str, float]]:
+        """Selects up to E responses with independently unique contexts and rewards."""
+        selected = []
+        contexts, rewards = set(), set()
         for response, reward in sorted(dataset, key=lambda item: item[1], reverse=True):
-            ranked.setdefault(response.strip(), (response, reward))
-        return list(ranked.values())[:self.config.E]
+            if len(selected) >= self.config.E:
+                break
+            if reward in rewards:
+                continue
+            context = self.task.extract_in_context(response)
+            if context is None or context in contexts:
+                continue
+            selected.append((response, reward))
+            contexts.add(context)
+            rewards.add(reward)
+        return selected
 
     def run(self):
         """Runs config.L steps of sampling config.M responses conditioned on the dataset, evaluating them and replacing
@@ -49,13 +51,12 @@ class Trainer(BaseTrainer):
         task, L, M = self.task, self.config.L, self.config.M
         dataset = []
         for l in range(L):
-            prompts = []
-            for m in range(M):
-                if dataset:
-                    in_contexts = self.select_in_contexts(dataset)
-                    prompts.append(task.prompt_with_rewards([response for response, _ in in_contexts], [reward for _, reward in in_contexts]))
-                else:
-                    prompts.append(task.prompt())
+            if dataset:
+                examples = self.select_in_contexts(dataset)
+                prompt = task.prompt_with_rewards([r for r, _ in examples], [v for _, v in examples])
+            else:
+                prompt = task.prompt()
+            prompts = [prompt] * M
             responses = self.client.generate(prompts)
             rewards = torch.tensor(task.evaluate(responses), dtype=torch.float64)
             dataset = [(response, reward) for response, reward in zip(responses, rewards.tolist()) if math.isfinite(reward)] or dataset

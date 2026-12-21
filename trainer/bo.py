@@ -1,8 +1,8 @@
 """Searches config.task.name's responses toward a higher reward by sampling from a power mean of the config.N most recent
 prompts' distributions, with Bayesian optimization of w ∈ R^N, whose softmax is the weights and whose shift sets ρ.
 
-Each of config.L steps evaluates config.M responses, and the config.E highest rewards among its distinct responses are
-the in-context examples of one new prompt. The pool is the config.N most recent such prompts.
+Each of config.L steps evaluates config.M responses and selects up to config.E examples with distinct contexts
+and distinct rewards for the next prompt. The pool holds the config.N most recent prompts.
 
 - The first config.N steps, which fill the pool, are best-of-n: config.M iid responses to the most recent prompt, or to
   the task's prompt at first, in one generate call.
@@ -163,20 +163,22 @@ class Trainer(BaseTrainer):
             log_mode="INCREMENTAL",
         )
 
-    def select_in_contexts(self, dataset: list) -> list:
-        """The dataset's in-context examples: those of the config.E highest rewards among distinct stripped responses,
-        highest first, each response's highest-rewarded copy. An earlier example comes first on ties.
-
-        Args:
-            dataset: list (D) of (str, float), the responses with their rewards, nonempty
-
-        Returns:
-            list (at most config.E) of (str, float)
-        """
-        ranked = {}
+    def select_in_contexts(self, dataset: list[tuple[str, float]]) -> list[tuple[str, float]]:
+        """Selects up to E responses with independently unique contexts and rewards."""
+        selected = []
+        contexts, rewards = set(), set()
         for response, reward in sorted(dataset, key=lambda item: item[1], reverse=True):
-            ranked.setdefault(response.strip(), (response, reward))
-        return list(ranked.values())[:self.config.E]
+            if len(selected) >= self.config.E:
+                break
+            if reward in rewards:
+                continue
+            context = self.task.extract_in_context(response)
+            if context is None or context in contexts:
+                continue
+            selected.append((response, reward))
+            contexts.add(context)
+            rewards.add(reward)
+        return selected
 
     def run_best_of_n_step(self, prompt: str) -> tuple[list[str], list[float]]:
         """Returns config.M iid responses to the prompt and their rewards."""
