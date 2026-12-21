@@ -1196,7 +1196,8 @@ class AnalogueCircuit:
     bulk, and drain and source, summed, positive resistors and capacitors, and voltage sources from a node to ground,
     gnd or 0, of 0 to 1.2 V DC and no AC but the inputs' from set_circuit_bias, without raw SPICE, includes or
     libraries, its values as ngspice reads them at the operating point evaluate_circuit scores; evaluate_circuit
-    succeeds, with Vdd at 1.2 V, a positive power, a finite GBW and a finite DC gain above 0 dB; and at 100 Hz, at the
+    succeeds, with Vdd at 1.2 V, positive power, finite GBW and finite DC gain. All tasks score nonpositive
+    DC gain in dB. At 100 Hz, at the
     bias and load evaluate_circuit scores, the differential gain |A_p − A_n| is above 1e-5 and above the common-mode
     gain |A_p + A_n| by 1e-5, the gains problem_check/Opamp.py compares. run.py's repair conversation, its
     parameterization by the model and the Bayesian sizing are left out.
@@ -1331,7 +1332,12 @@ class AnalogueCircuit:
             v_name = helper._find_input_source(circuit)
             circuit = helper.set_circuit_bias(circuit, v_name, helper.find_dc_operating_point(circuit.simulator(), v_name, circuit))
             reward, info = helper.evaluate_circuit(circuit, target)
-            if info["gain"] is None or not all(map(math.isfinite, (reward, info["gain"], info["gbw"], info["power"]))) or info["gain"] <= 0 or not has_cmos_values(circuit):
+            gain = info["gain"]
+            if gain is None or not all(map(math.isfinite, (reward, gain, info["gbw"], info["power"]))):
+                return None
+            if gain <= 0:
+                reward = gain
+            if not has_cmos_values(circuit):
                 return None
             dm_gain = ac_gain(circuit)
             vinn = circuit.element("Vinn")
@@ -1365,7 +1371,7 @@ class AnalogueCircuit:
 
     def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
         """Every response's netlist as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
-        with its reward in TARGET's unit, numbered from 1 in the given order, for SCS's later generations.
+        with its reward and corresponding unit, numbered from 1 in the given order.
 
         Args:
             responses: list (G) of str, G ≥ 1, each holding a netlist
@@ -1374,9 +1380,10 @@ class AnalogueCircuit:
         Returns:
             str
         """
-        metric_name, unit, _ = self.METRICS[self.target]
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
+            metric = "gain" if reward <= 0 else self.target
+            metric_name, unit, _ = self.METRICS[metric]
             in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=reward, unit=unit, code=self.extract_in_context(response)))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
 
