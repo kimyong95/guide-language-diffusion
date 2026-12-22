@@ -43,19 +43,20 @@ SAMPLING_PARAMS = {
 class SGLangClient:
     """Sends each batch to one worker, as one concurrent request per prompt, or per group of prompts.
 
-    generate samples under the model's SAMPLING_PARAMS of the mode enable_thinking picks; group_generate is greedy.
+    generate, gumbel_generate and group_generate sample under sampling_params, by default the model's SAMPLING_PARAMS
+    of the mode enable_thinking picks.
     """
 
     def __init__(
         self, name="qwen-next-instruct", *, max_new_tokens=8192,
-        enable_thinking=False, reasoning_effort="medium", timeout=3600,
+        enable_thinking=False, reasoning_effort="medium", timeout=3600, sampling_params=None,
     ):
         self.model_name = name
         self.max_new_tokens = max_new_tokens
         self.enable_thinking = enable_thinking
         self.reasoning_effort = reasoning_effort
         self.timeout = timeout
-        self.sampling_params = SAMPLING_PARAMS[name]["thinking" if enable_thinking else "instruct"]
+        self.sampling_params = sampling_params or SAMPLING_PARAMS[name]["thinking" if enable_thinking else "instruct"]
         self.session = requests.Session()
         self.session.trust_env = False
         self.session.mount("http://", requests.adapters.HTTPAdapter(pool_maxsize=1024))
@@ -149,14 +150,13 @@ class SGLangClient:
             for noise in noises
         ])
 
-    def group_generate(self, all_prompts: list[list[str]], all_weights: list[list[float]], all_rhos: list[float]) -> list[str]:
-        """Generates one response per group of prompts, each token the most likely under the group's power mean
-        (Σ_k w_k p_k^ρ)^(1/ρ).
+    def group_generate(self, all_prompts: list[list[str]], all_weights: list[list[float]]) -> list[str]:
+        """Generates one response per group of prompts, each token sampled under SAMPLING_PARAMS from the product of
+        the group's distributions Π_k p_k^w_k.
 
         Args:
             all_prompts: Each group's user messages.
             all_weights: Each group's weights w_k, one per prompt.
-            all_rhos: Each group's ρ, 1 for the sum Σ_k w_k p_k and 0 for the product Π_k p_k^w_k.
 
         Returns:
             The responses in input order, including thinking when enabled.
@@ -165,8 +165,9 @@ class SGLangClient:
             RuntimeError: No worker is ready, or a request failed.
         """
         return self.complete_all("v1/chat/group_completions", [
-            {"messages": [[{"role": "user", "content": prompt}] for prompt in prompts], "weights": weights, "rho": rho}
-            for prompts, weights, rho in zip(all_prompts, all_weights, all_rhos, strict=True)
+            {"messages": [[{"role": "user", "content": prompt}] for prompt in prompts], "weights": weights,
+             **self.sampling_params}
+            for prompts, weights in zip(all_prompts, all_weights, strict=True)
         ])
 
 

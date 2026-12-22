@@ -2,7 +2,8 @@
 
 generate samples one response per prompt under the model's SAMPLING_PARAMS of its mode, thinking or instruct.
 group_generate generates one response per group of prompts, one request per prompt, through sglang_extend: each token is
-the most likely under the power mean of the group's requests and given to all of them, so they advance and stop together.
+the most likely under the product of the group's requests' distributions and given to all of them, so they advance and
+stop together.
 log_probs scores responses after prompts.
 
 SGLang holds its KV cache only while generating, released through torch_memory_saver between generations, so that the
@@ -217,24 +218,23 @@ class Pipeline:
         log_P = [sum(logprob for logprob, _, _ in output["meta_info"]["input_token_logprobs"][1:]) for output in outputs]
         return torch.tensor(log_P, dtype=torch.float64).view(len(prompts), len(responses))
 
-    def group_generate(self, all_prompts, all_weights, all_rhos):
-        """Generates one response per group of prompts, each token the most likely under GroupLogitProcessor's power
-        mean (Σ_k w_k p_k^ρ)^(1/ρ) of the group's prompts, each response of max_new_tokens at most.
+    def group_generate(self, all_prompts, all_weights):
+        """Generates one response per group of prompts, each token the most likely under GroupLogitProcessor's product
+        Π_k p_k^w_k of the group's prompts' distributions, each response of max_new_tokens at most.
 
         Args:
             all_prompts: list (B) of list (G_b) of str, each group's prompts
             all_weights: list (B) of list (G_b) of float, each group's prompts' weights w_k
-            all_rhos: list (B) of float, each group's ρ, 1 for the sum Σ_k w_k p_k and 0 for the product Π_k p_k^w_k
 
         Returns:
             list (B) of str, each response after strip_thinking
         """
         input_ids, sampling_params, group_starts = [], [], []
-        for prompts, weights, rho in zip(all_prompts, all_weights, all_rhos):
+        for prompts, weights in zip(all_prompts, all_weights):
             prompt_tokens = self.apply_chat_template(prompts, enable_thinking=self.enable_thinking, reasoning_effort=self.reasoning_effort)
             group_starts.append(len(input_ids))
             input_ids += prompt_tokens
-            custom_params = {"group": uuid.uuid4().hex, "size": len(prompts), "rho": rho}
+            custom_params = {"group": uuid.uuid4().hex, "size": len(prompts)}
             sampling_params += [
                 {"temperature": 0, "max_new_tokens": self.max_new_tokens, "custom_params": {**custom_params, "weight": weight}}
                 for weight in weights

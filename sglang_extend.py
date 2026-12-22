@@ -1,5 +1,5 @@
 """SGLang 0.5.23 extended with group generation: requests sharing custom_params["group"] generate the same tokens, each
-the most likely under the power mean of the group's requests, and are scheduled together.
+picked from the product of the group's requests' distributions, and are scheduled together.
 
 GroupLogitProcessor picks each group's token and gives it to all of its requests. run_group_scheduler_process keeps a
 group's requests in the same batches: GroupPrefillAdder prefills them through SGLang's chunked prefill, each up to its
@@ -8,6 +8,8 @@ together. group_completions serves a group over HTTP.
 """
 
 import functools
+import os
+import types
 import uuid
 
 import torch
@@ -15,11 +17,16 @@ from fastapi import Request
 from pydantic import BaseModel, Field, FiniteFloat, PositiveInt
 from sglang.srt.entrypoints.engine import Engine
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+from sglang.srt.layers.sampler import Sampler
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler, run_scheduler_process
 from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
+
+# Read by the scheduler processes, spawned after this import, so that every TP rank takes the same token.
+os.environ["SYNC_TOKEN_IDS_ACROSS_TP"] = "1"
 
 
 def group(req):
@@ -27,13 +34,45 @@ def group(req):
     return (req.sampling_params.custom_params or {}).get("group")
 
 
-class GroupLogitProcessor(CustomLogitProcessor):
-    """Picks each group's most likely next token under the power mean of its requests, and leaves it the only finite
-    logit in each of the group's rows.
+def sample_tokens(probs, all_sampling_params):
+    """One token per row, by SGLang's own Sampler._sample_from_probs.
 
-    The power mean is (Σ_k w_k p_k^ρ)^(1/ρ) of p_k, the model under the group's request k, and w_k, the request's
-    weight: the sum Σ_k w_k p_k at ρ = 1, and its limit, the product Π_k p_k^w_k, at ρ = 0. A row's custom_params hold
-    its group, the group's size G and rho, and its request's weight.
+    Args:
+        probs: (G, V), each row's softmax at its temperature
+        all_sampling_params: list (G) of SamplingParams, each row's
+
+    Returns:
+        (G) int
+    """
+    top_ks = [sampling_params.top_k for sampling_params in all_sampling_params]
+    top_ps = [sampling_params.top_p for sampling_params in all_sampling_params]
+    min_ps = [sampling_params.min_p for sampling_params in all_sampling_params]
+    need_top_k_sampling = any(top_k != TOP_K_ALL for top_k in top_ks)
+    need_top_p_sampling = any(top_p != 1.0 for top_p in top_ps)
+    need_min_p_sampling = any(min_p > 0 for min_p in min_ps)
+    sampling_info = types.SimpleNamespace(
+        sampling_mask_batch_indices=None,
+        sampling_seed=None,
+        top_ks=torch.tensor(top_ks, dtype=torch.int32, device=probs.device),
+        top_ps=torch.tensor(top_ps, dtype=torch.float, device=probs.device),
+        min_ps=torch.tensor(min_ps, dtype=torch.float, device=probs.device),
+        need_top_k_sampling=need_top_k_sampling,
+        need_top_p_sampling=need_top_p_sampling,
+        need_min_p_sampling=need_min_p_sampling,
+        max_top_k=max(top_ks),
+    )
+    simple_sampling_case = not (need_top_k_sampling or need_top_p_sampling or need_min_p_sampling)
+    # _sample_from_probs uses no attribute of self.
+    return Sampler._sample_from_probs(None, probs, sampling_info, None, simple_sampling_case)[0]
+
+
+class GroupLogitProcessor(CustomLogitProcessor):
+    """Samples each group's next token from the product of its requests' distributions under the group's sampling
+    parameters, as SGLang's Sampler samples a request's, and leaves it the only finite logit in each of the group's rows.
+
+    The product is q ∝ Π_k p_k^w_k of p_k, the model under the group's request k, and w_k, the request's weight. A
+    row's custom_params hold its group, the group's size G and its request's weight; its sampling parameters are its
+    request's own. TP ranks sample on their own, so SYNC_TOKEN_IDS_ACROSS_TP has SGLang make them agree.
     """
 
     def __call__(self, logits, custom_param_list):
@@ -60,16 +99,15 @@ class GroupLogitProcessor(CustomLogitProcessor):
             raise RuntimeError(f"groups split across batches, requests per group: { {group: len(members) for group, members in groups.items()} }")
 
         group_indices = {group: g for g, group in enumerate(groups)}
-        # Every TP rank picks on its own, so this must be deterministic.
         rows_group = torch.tensor([group_indices[params["group"]] for params in custom_param_list], device=logits.device)
         weights = torch.tensor([params["weight"] for params in custom_param_list], dtype=torch.double, device=logits.device)
-        rhos = torch.tensor([params["rho"] for params in custom_param_list], dtype=torch.double, device=logits.device)
-        rhos = torch.where(rhos.abs() < 1e-8, 1e-8, rhos)
-        # The power mean increases with Σ_k w_k p_k^ρ / ρ, so both have the same most likely token.
-        groups_weights = torch.nn.functional.one_hot(rows_group).T * (weights / rhos)
-        p_rho = logits[rows].double().log_softmax(-1).mul_(rhos[:, None]).clamp_(max=700).exp_()  # exp overflows above 709.
-        tokens = (groups_weights @ p_rho).argmax(-1)
-        logits[rows] = torch.full_like(logits[rows], float("-inf")).scatter_(1, tokens[rows_group, None], 0)
+        # Finite, so that the matmul's zeros for other groups' rows give 0, not NaN; 0 · log 0 = 0.
+        weighted_log_p = logits[rows].double().log_softmax(-1).mul_(weights[:, None]).nan_to_num_(nan=0.)
+        log_q = torch.nn.functional.one_hot(rows_group).T.double() @ weighted_log_p  # (G, V), unnormalized
+        all_sampling_params = [custom_param_list[members[0]]["__req__"].sampling_params for members in groups.values()]
+        temperatures = torch.tensor([sampling_params.temperature for sampling_params in all_sampling_params], dtype=torch.double, device=logits.device)
+        tokens = sample_tokens(log_q.div_(temperatures[:, None]).softmax(-1).float(), all_sampling_params)
+        logits[rows] = torch.full_like(logits[rows], float("-inf")).scatter_(1, tokens[rows_group, None].long(), 0)
         return logits
 
 
@@ -227,24 +265,30 @@ async def gumbel_completions(request: GumbelCompletionRequest, raw_request: Requ
 
 
 class GroupCompletionRequest(BaseModel, extra="forbid"):
-    """A group of prompts to generate one response from, greedily.
+    """A group of prompts to generate one response from.
 
     Attributes:
         messages: list (G), each prompt's messages
-        weights: list (G), each prompt's weight w_k in the power mean (Σ_k w_k p_k^ρ)^(1/ρ)
-        rho: the power mean's ρ, 1 for the sum and 0 for the product
+        weights: list (G), each prompt's weight w_k in the product Π_k p_k^w_k
+        temperature, top_k, top_p, min_p: applied to the product, greedy at temperature 0
+        presence_penalty, repetition_penalty: applied to each p_k
     """
 
     model: str
     messages: list[list[dict]]
     weights: list[FiniteFloat]
-    rho: FiniteFloat
     max_completion_tokens: PositiveInt
     chat_template_kwargs: dict | None = None
+    temperature: FiniteFloat = 0.
+    top_k: int = -1
+    top_p: FiniteFloat = 1.
+    min_p: FiniteFloat = 0.
+    presence_penalty: FiniteFloat = 0.
+    repetition_penalty: FiniteFloat = 1.
 
 
 async def group_completions(request: GroupCompletionRequest, raw_request: Request):
-    """Generates one response from a group's power mean, in the format of /v1/chat/completions."""
+    """Generates one response from the product of a group's distributions, in the format of /v1/chat/completions."""
     from sglang.srt.entrypoints.http_server import get_global_state
     chat = raw_request.app.state.openai_serving_chat
     tokenizer_manager = chat.tokenizer_manager
@@ -259,9 +303,11 @@ async def group_completions(request: GroupCompletionRequest, raw_request: Reques
                 model=request.model, messages=messages, chat_template_kwargs=request.chat_template_kwargs,
             ))
             input_ids.append(prompt.input_ids or tokenizer_manager.tokenizer.encode(prompt.text))
-        custom_params = {"group": uuid.uuid4().hex, "size": size, "rho": request.rho}
+        custom_params = {"group": uuid.uuid4().hex, "size": size}
         sampling_params = [
-            {"temperature": 0, "max_new_tokens": request.max_completion_tokens, "custom_params": {**custom_params, "weight": weight}}
+            {"temperature": request.temperature, "top_k": request.top_k, "top_p": request.top_p, "min_p": request.min_p,
+             "presence_penalty": request.presence_penalty, "repetition_penalty": request.repetition_penalty,
+             "max_new_tokens": request.max_completion_tokens, "custom_params": {**custom_params, "weight": weight}}
             for weight in request.weights
         ]
 

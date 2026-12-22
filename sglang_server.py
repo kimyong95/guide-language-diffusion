@@ -2,7 +2,8 @@
 
     python sglang_server.py --model qwen-next-instruct --port 30000 --tp 2
 
-Besides SGLang's endpoints, /v1/chat/group_completions generates one response per group of prompts, greedily.
+Besides SGLang's endpoints, /v1/chat/group_completions generates one response per group of prompts, sampled from
+the product of their distributions.
 /v1/chat/gumbel_completions reuses one gumbel_noise vector across all generated tokens.
 """
 
