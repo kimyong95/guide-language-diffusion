@@ -12,7 +12,8 @@ def get_config():
 
     config.L = 100  # total number of steps
     config.M = 100  # number of new samples per step
-    config.N = 7    # number of prompts, 2**K - 1 for K ranked examples
+    config.N = 5    # number of interleaved prompts
+    config.B = 10   # samples per BO update
 
     config.bo = ml_collections.ConfigDict()
     config.bo.noise_variance = 0.5   # observation noise variance

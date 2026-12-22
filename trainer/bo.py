@@ -1,17 +1,16 @@
 """Searches for higher rewards by mixing prompts built from one batch's best distinct examples.
 
-The first step samples IID responses. BO uses the 5 hardcoded subsets ((0,), (1,), (2,), (0, 1), (0, 1, 2)) of the
-latest batch's top 3 examples with distinct contexts and rewards.
+BO interleaves the latest batch's top 3N examples with distinct contexts and rewards across N prompts.
+Each prompt uses the available ranks i, i + N, i + 2N. Batches without usable examples lead to IID sampling.
 
 Each BO step optimizes positive simplex weights for the product of the prompts' distributions (rho = 0.0) across
-config.M sequential greedy responses.
+config.M greedy responses in batches of up to config.B.
 
 Run python trainer/bo.py --config config/bo.py with a tag:server worker available.
 """
 
 import math
 import sys
-import time
 
 import scipy.optimize
 import torch
@@ -22,7 +21,6 @@ from ml_collections import config_flags
 from trainer.base import BaseTrainer
 
 FLAGS = flags.FLAGS
-PROMPT_GROUPS = ((0,), (1,), (2,), (0, 1), (0, 1, 2))
 
 
 def normalize_rewards(rewards: list[float], z_min: float = -3.0) -> torch.Tensor:
@@ -67,9 +65,8 @@ class BayesianOptimizer:
         self.num_candidates = num_candidates
         self.num_starts = num_starts
         self.rewards = []
-        self.W = torch.zeros(0, n, dtype=torch.float64)
-        self.Y = torch.zeros(0, dtype=torch.float64)
-        self.L = torch.zeros(0, 0, dtype=torch.float64)
+        self.X = torch.empty(0, n, dtype=torch.float64)
+        self.Y = torch.empty(0, dtype=torch.float64)
 
     @staticmethod
     def to_weights(u: torch.Tensor) -> torch.Tensor:
@@ -105,28 +102,30 @@ class BayesianOptimizer:
     def rbf_kernel(self, W1: torch.Tensor, W2: torch.Tensor) -> torch.Tensor:
         return torch.exp(-torch.cdist(W1, W2).square() / (2.0 * self.length_scale ** 2))
 
-    def observe(self, weights: torch.Tensor, reward: float):
-        """Records the reward of simplex weights, possibly nonfinite, and normalizes all rewards again."""
-        # Appends one row to the Cholesky factor of the kernel matrix.
-        L_21 = torch.linalg.solve_triangular(self.L, self.rbf_kernel(self.W, weights[None]), upper=False).T
-        L_22 = self.cholesky(1.0 + self.noise_variance - L_21 @ L_21.T)
-        self.L = torch.cat([torch.nn.functional.pad(self.L, (0, 1)), torch.cat([L_21, L_22], dim=1)])
-        self.W = torch.cat([self.W, weights[None]])
-        self.rewards.append(reward)
-        self.Y = normalize_rewards(self.rewards)
+    def observe(self, batch: torch.Tensor, rewards: list[float]):
+        """Records a batch of measured rewards and renormalizes all observations."""
+        if len(batch) != len(rewards):
+            raise ValueError("Expected one reward per weight vector")
+        for reward in rewards:
+            self.rewards.append(float(reward))
+            self.Y = normalize_rewards(self.rewards)
+        self.X = torch.cat([self.X, batch])
 
-    def log_ei(self, W: torch.Tensor) -> torch.Tensor:
-        """Returns the (B) LogEI of (B, n) w."""
-        alpha = torch.cholesky_solve(self.Y[:, None], self.L)[:, 0]
-        K = self.rbf_kernel(self.W, W)
-        mean = K.T @ alpha
-        std = (1.0 - torch.linalg.solve_triangular(self.L, K, upper=False).square().sum(0)).clamp(min=1e-12).sqrt()
-        return torch.log(std) + self.log_ei_from_z((mean - self.Y.max()) / std)
+    def maximize_log_ei(self, X: torch.Tensor) -> torch.Tensor:
+        """Maximizes LogEI with pending points included only in the posterior variance."""
+        n = len(self.rewards)
+        kernel = self.rbf_kernel(X, X)
+        kernel.diagonal()[:n].add_(self.noise_variance)
+        L = self.cholesky(kernel)
+        alpha = torch.cholesky_solve(self.Y[:, None], L[:n, :n]).flatten()
+        best = self.Y.max() if n else 0.0
 
-    def propose(self) -> torch.Tensor:
-        """Returns the (n) simplex weights maximizing LogEI, or uniform 1/n before any observation."""
-        if not self.rewards:
-            return torch.full((self.n,), 1.0 / self.n, dtype=torch.float64)
+        def log_ei(weights):
+            k = self.rbf_kernel(X, weights)
+            mean = k[:n].T @ alpha
+            v = torch.linalg.solve_triangular(L, k, upper=False)
+            std = (1.0 - v.square().sum(0)).clamp_min(1e-12).sqrt()
+            return torch.log(std) + self.log_ei_from_z((mean - best) / std)
 
         n_half = self.num_candidates // 2
         U = torch.cat([
@@ -136,11 +135,11 @@ class BayesianOptimizer:
             6.0 * torch.eye(self.n, dtype=torch.float64),
         ])
         with torch.no_grad():
-            U_starts = U[self.log_ei(self.to_weights(U)).topk(min(self.num_starts, len(U))).indices]
+            U_starts = U[log_ei(self.to_weights(U)).topk(min(self.num_starts, len(U))).indices]
 
         def objective(u_np):
             u = torch.tensor(u_np, dtype=torch.float64, requires_grad=True)
-            loss = -self.log_ei(self.to_weights(u[None]))[0]
+            loss = -log_ei(self.to_weights(u[None]))[0]
             (grad,) = torch.autograd.grad(loss, u)
             return loss.item(), grad.numpy()
 
@@ -151,14 +150,29 @@ class BayesianOptimizer:
 
         W_refined = torch.stack(refined)
         with torch.no_grad():
-            return W_refined[self.log_ei(W_refined).argmax()]
+            return W_refined[log_ei(W_refined).argmax()]
+
+    def propose(self, size: int) -> torch.Tensor:
+        """Selects a batch by Kriging Believer, starting with uniform weights."""
+        n = len(self.X)
+        X = self.X.new_empty(n + size, self.n)
+        X[:n] = self.X
+        for i in range(n, n + size):
+            if i and self.n > 1:
+                X[i] = self.maximize_log_ei(X[:i])
+            else:
+                X[i].fill_(1.0 / self.n)
+        return X[n:].clone()
 
 
 class Trainer(BaseTrainer):
 
     def __init__(self, config):
-        self.K = 3
-        self.prompt_groups = PROMPT_GROUPS
+        if config.N < 1 or config.B < 1:
+            raise ValueError("N and B must be positive")
+        N = config.N
+        self.K = 3 * N
+        self.prompt_groups = tuple((i, i + N, i + 2 * N) for i in range(N))
         super().__init__(config)
 
     def select_in_contexts(self, dataset: list[tuple[str, float]]) -> list[tuple[str, float]]:
@@ -179,29 +193,32 @@ class Trainer(BaseTrainer):
         return selected
 
     def run_bo_step(self, l: int, prompts: list[str]) -> tuple[list[str], list[float]]:
-        """Returns config.M sequential greedy responses and their rewards, each from the product of the prompts'
-        distributions (rho = 0.0) under the simplex weights proposed from the rewards before it."""
+        """Generates and scores each batch before proposing the next one."""
         bo = BayesianOptimizer(len(prompts), **self.config.bo)
         responses = []
-        for m in range(self.config.M):
-            weights = bo.propose()
-            (response,) = self.client.group_generate([prompts], [weights.tolist()], [0.0])
-            (reward,) = self.task.evaluate([response])
-            bo.observe(weights, reward)
-            responses.append(response)
-            print(f"[step {l + 1} sample {m + 1}] weights={weights.tolist()} reward={reward}", flush=True)
+        for m in range(0, self.config.M, self.config.B):
+            size = min(self.config.B, self.config.M - m)
+            weights = bo.propose(size)
+            batch = self.client.group_generate([prompts] * size, weights.tolist(), [0.0] * size)
+            rewards = self.task.evaluate(batch)
+            bo.observe(weights, rewards)
+            for i, (w, reward) in enumerate(zip(weights, rewards, strict=True), m + 1):
+                print(f"[step {l + 1} sample {i}] weights={w.tolist()} reward={reward}", flush=True)
+            responses.extend(batch)
         return responses, bo.rewards
 
     def build_bo_prompts(self, examples: list[tuple[str, float]]) -> list[str]:
-        """Builds prompts for the hardcoded subsets available from examples."""
-        return [
-            self.task.prompt_with_rewards([examples[i][0] for i in group], [examples[i][1] for i in group])
-            for group in self.prompt_groups
-            if max(group) < len(examples)
-        ]
+        """Builds one prompt per nonempty group, skipping unavailable ranks."""
+        prompts = []
+        for group in self.prompt_groups:
+            selected = [examples[i] for i in group if i < len(examples)]
+            if selected:
+                responses, rewards = zip(*selected)
+                prompts.append(self.task.prompt_with_rewards(list(responses), list(rewards)))
+        return prompts
 
     def run(self):
-        """Samples one IID batch followed by BO over the 5 hardcoded ranked example subsets."""
+        """Runs BO over interleaved prompts whenever the previous batch has usable examples."""
         L, M = self.config.L, self.config.M
         prompts = [self.task.prompt()] * M
         bo_prompts: list[str] | None = None
@@ -219,7 +236,7 @@ class Trainer(BaseTrainer):
             rewards = torch.tensor(rewards, dtype=torch.float64)
             self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards, extra={"step": l})
             self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses, prompts=prompts if bo_prompts is None else [None] * M)
-            bo_prompts = self.build_bo_prompts(self.select_in_contexts(dataset))
+            bo_prompts = self.build_bo_prompts(self.select_in_contexts(dataset)) or None
 
             print(
                 f"[step {l + 1:3d}/{L} | eval {objective_evaluations:5d}/{L * M}] "
@@ -235,7 +252,7 @@ if __name__ == "__main__":
     config_flags.DEFINE_config_file(
         "config",
         "config/bo.py",
-        "One IID batch followed by Bayesian optimization over the 5 hardcoded ranked example subsets.",
+        "Bayesian optimization over five interleaved groups of ranked examples.",
     )
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)
