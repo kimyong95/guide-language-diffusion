@@ -3,6 +3,7 @@
     python sglang_server.py --model qwen-next-instruct --port 30000 --tp 2
 
 Besides SGLang's endpoints, /v1/chat/group_completions generates one response per group of prompts, greedily.
+/v1/chat/gumbel_completions reuses one gumbel_noise vector across all generated tokens.
 """
 
 import argparse
@@ -10,7 +11,7 @@ import os
 
 from sglang.srt.utils import kill_process_tree
 
-from sglang_extend import group_completions, run_group_scheduler_process
+from sglang_extend import group_completions, gumbel_completions, run_group_scheduler_process
 
 QUANT_MODELS = {
     "qwen-coder-next": {
@@ -70,7 +71,7 @@ def main():
         import torch
         args.tp = torch.cuda.device_count()
 
-    from sglang.srt.entrypoints.http_server import app, launch_server
+    from sglang.srt.entrypoints.http_server import app, get_global_state, launch_server
     from sglang.srt.server_args import prepare_server_args
     server_args = prepare_server_args([
         "--model-path", model_path(args.model, args.quant),
@@ -83,7 +84,13 @@ def main():
         "--enable-custom-logit-processor",
         *extra,
     ])
+
+    @app.get("/v1/chat/gumbel_completions")
+    async def gumbel_info():
+        return {"vocab_size": get_global_state().tokenizer_manager.model_config.vocab_size}
+
     app.post("/v1/chat/group_completions")(group_completions)
+    app.post("/v1/chat/gumbel_completions")(gumbel_completions)
     try:
         launch_server(server_args, run_scheduler_process_func=run_group_scheduler_process)
     finally:

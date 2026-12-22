@@ -137,6 +137,18 @@ class SGLangClient:
             for prompt in prompts
         ])
 
+    def gumbel_vocab_size(self) -> int:
+        """Returns the worker's logit dimension, including padded vocabulary IDs."""
+        return self.get(f"{self.select_worker()}/v1/chat/gumbel_completions")["vocab_size"]
+
+    def gumbel_generate(self, prompt: str, noises: list[list[float]]) -> list[str]:
+        """Samples the same prompt concurrently with one fixed Gumbel vector per response."""
+        return self.complete_all("v1/chat/gumbel_completions", [
+            {"messages": [{"role": "user", "content": prompt}], "separate_reasoning": False,
+             "gumbel_noise": noise, **self.sampling_params}
+            for noise in noises
+        ])
+
     def group_generate(self, all_prompts: list[list[str]], all_weights: list[list[float]], all_rhos: list[float]) -> list[str]:
         """Generates one response per group of prompts, each token the most likely under the group's power mean
         (Σ_k w_k p_k^ρ)^(1/ρ).
