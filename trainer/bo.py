@@ -1,14 +1,14 @@
 """Searches for higher rewards by mixing prompts built from one batch's best distinct examples.
 
-The first step samples IID responses. BO uses all nonempty subsets of the latest batch's top K
-examples with distinct contexts and rewards, giving config.N = 2**K - 1 prompts.
+The first step samples IID responses. BO uses the 5 hardcoded subsets ((0,), (1,), (2,), (0, 1), (0, 1, 2)) of the
+latest batch's top 3 examples with distinct contexts and rewards.
 
-Each BO step optimizes the weights and ρ of the prompts' power mean for config.M sequential greedy responses.
+Each BO step optimizes positive simplex weights for the product of the prompts' distributions (rho = 0.0) across
+config.M sequential greedy responses.
 
 Run python trainer/bo.py --config config/bo.py with a tag:server worker available.
 """
 
-import itertools
 import math
 import sys
 import time
@@ -22,6 +22,7 @@ from ml_collections import config_flags
 from trainer.base import BaseTrainer
 
 FLAGS = flags.FLAGS
+PROMPT_GROUPS = ((0,), (1,), (2,), (0, 1), (0, 1, 2))
 
 
 def normalize_rewards(rewards: list[float], z_min: float = -3.0) -> torch.Tensor:
@@ -52,15 +53,16 @@ def normalize_rewards(rewards: list[float], z_min: float = -3.0) -> torch.Tensor
 
 
 class BayesianOptimizer:
-    """A GP optimizer maximizing LogEI over w ∈ R^n.
+    """A GP optimizer maximizing LogEI over simplex weights w ∈ Δ^{n-1} = {w ∈ R^n : w_i > 0, Σ w_i = 1}.
 
-    The GP has zero mean, unit variance and an RBF kernel of length scale sqrt(n). Its targets Y are normalize_rewards
-    of all rewards so far.
+    The GP has zero mean, unit variance and an RBF kernel of length scale 1 / sqrt(2) (half the simplex diameter
+    sqrt(2)) directly in simplex weight space, maximizing LogEI via clamped softmax parameterization. Its targets Y are
+    normalize_rewards of all rewards so far.
     """
 
     def __init__(self, n: int, noise_variance: float, num_candidates: int, num_starts: int):
         self.n = n
-        self.length_scale = math.sqrt(n)
+        self.length_scale = 1.0 / math.sqrt(2.0)
         self.noise_variance = noise_variance
         self.num_candidates = num_candidates
         self.num_starts = num_starts
@@ -70,9 +72,9 @@ class BayesianOptimizer:
         self.L = torch.zeros(0, 0, dtype=torch.float64)
 
     @staticmethod
-    def to_weights_and_rho(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns the (n) weights softmax(w) and ρ = shift / 4 + 1/2, the shift being w's mean, which softmax ignores."""
-        return torch.softmax(w, dim=-1), w.mean() / 4.0 + 0.5
+    def to_weights(u: torch.Tensor) -> torch.Tensor:
+        """Maps unconstrained logits u to strictly positive simplex weights via clamped softmax."""
+        return torch.softmax(u.clamp(-10.0, 10.0), dim=-1)
 
     @staticmethod
     def cholesky(A: torch.Tensor) -> torch.Tensor:
@@ -103,13 +105,13 @@ class BayesianOptimizer:
     def rbf_kernel(self, W1: torch.Tensor, W2: torch.Tensor) -> torch.Tensor:
         return torch.exp(-torch.cdist(W1, W2).square() / (2.0 * self.length_scale ** 2))
 
-    def observe(self, w: torch.Tensor, reward: float):
-        """Records the reward of w, possibly nonfinite, and normalizes all rewards again."""
+    def observe(self, weights: torch.Tensor, reward: float):
+        """Records the reward of simplex weights, possibly nonfinite, and normalizes all rewards again."""
         # Appends one row to the Cholesky factor of the kernel matrix.
-        L_21 = torch.linalg.solve_triangular(self.L, self.rbf_kernel(self.W, w[None]), upper=False).T
+        L_21 = torch.linalg.solve_triangular(self.L, self.rbf_kernel(self.W, weights[None]), upper=False).T
         L_22 = self.cholesky(1.0 + self.noise_variance - L_21 @ L_21.T)
         self.L = torch.cat([torch.nn.functional.pad(self.L, (0, 1)), torch.cat([L_21, L_22], dim=1)])
-        self.W = torch.cat([self.W, w[None]])
+        self.W = torch.cat([self.W, weights[None]])
         self.rewards.append(reward)
         self.Y = normalize_rewards(self.rewards)
 
@@ -122,40 +124,41 @@ class BayesianOptimizer:
         return torch.log(std) + self.log_ei_from_z((mean - self.Y.max()) / std)
 
     def propose(self) -> torch.Tensor:
-        """Returns the (n) w maximizing LogEI, or zeros, the uniform weights and ρ = 1/2, before any observation."""
+        """Returns the (n) simplex weights maximizing LogEI, or uniform 1/n before any observation."""
         if not self.rewards:
-            return torch.zeros(self.n, dtype=torch.float64)
+            return torch.full((self.n,), 1.0 / self.n, dtype=torch.float64)
 
-        # The wider half and the last rows reach weights near 0 and 1.
-        W = torch.randn(self.num_candidates, self.n, dtype=torch.float64)
-        W[::2] *= 3.0
-        W = torch.cat([W, 6.0 * torch.eye(self.n, dtype=torch.float64)])
-        # Drawn on its own, the shift has standard deviation 1 for every n, so ρ is in [0, 1] with probability 95%.
-        shift = torch.randn(len(W), 1, dtype=torch.float64)
-        W += shift - W.mean(-1, keepdim=True)
-        W_starts = W[self.log_ei(W).topk(self.num_starts).indices]
+        n_half = self.num_candidates // 2
+        U = torch.cat([
+            torch.randn(n_half, self.n, dtype=torch.float64),
+            3.0 * torch.randn(self.num_candidates - n_half, self.n, dtype=torch.float64),
+            torch.zeros(1, self.n, dtype=torch.float64),
+            6.0 * torch.eye(self.n, dtype=torch.float64),
+        ])
+        with torch.no_grad():
+            U_starts = U[self.log_ei(self.to_weights(U)).topk(min(self.num_starts, len(U))).indices]
 
-        def objective(w):
-            w = torch.tensor(w, requires_grad=True)
-            loss = -self.log_ei(w[None])[0]
-            (grad,) = torch.autograd.grad(loss, w)
+        def objective(u_np):
+            u = torch.tensor(u_np, dtype=torch.float64, requires_grad=True)
+            loss = -self.log_ei(self.to_weights(u[None]))[0]
+            (grad,) = torch.autograd.grad(loss, u)
             return loss.item(), grad.numpy()
 
-        refined = [
-            torch.from_numpy(scipy.optimize.minimize(objective, w.numpy(), method="L-BFGS-B", jac=True, options={"maxiter": 30}).x)
-            for w in W_starts
-        ]
-        W = torch.stack([W_starts[0], *refined])
-        return W[self.log_ei(W).argmax()]
+        refined = [self.to_weights(U_starts[0:1])[0]]
+        for u0 in U_starts:
+            result = scipy.optimize.minimize(objective, u0.numpy(), method="L-BFGS-B", jac=True, options={"maxiter": 30})
+            refined.append(self.to_weights(torch.tensor(result.x, dtype=torch.float64)[None])[0])
+
+        W_refined = torch.stack(refined)
+        with torch.no_grad():
+            return W_refined[self.log_ei(W_refined).argmax()]
 
 
 class Trainer(BaseTrainer):
 
     def __init__(self, config):
-        K = config.N.bit_length()
-        assert K > 0 and config.N == 2**K - 1, "N must equal 2**K - 1 for a positive integer K"
-        self.K = K
-        self.prompt_groups = [group for size in range(1, K + 1) for group in itertools.combinations(range(K), size)]
+        self.K = 3
+        self.prompt_groups = PROMPT_GROUPS
         super().__init__(config)
 
     def select_in_contexts(self, dataset: list[tuple[str, float]]) -> list[tuple[str, float]]:
@@ -176,53 +179,52 @@ class Trainer(BaseTrainer):
         return selected
 
     def run_bo_step(self, l: int, prompts: list[str]) -> tuple[list[str], list[float]]:
-        """Returns config.M sequential greedy responses and their rewards, each from the power mean of the prompts'
-        distributions under the w proposed from the rewards before it."""
+        """Returns config.M sequential greedy responses and their rewards, each from the product of the prompts'
+        distributions (rho = 0.0) under the simplex weights proposed from the rewards before it."""
         bo = BayesianOptimizer(len(prompts), **self.config.bo)
         responses = []
         for m in range(self.config.M):
-            w = bo.propose()
-            weights, rho = bo.to_weights_and_rho(w)
-            (response,) = self.client.group_generate([prompts], [weights.tolist()], [rho.item()])
+            weights = bo.propose()
+            (response,) = self.client.group_generate([prompts], [weights.tolist()], [0.0])
             (reward,) = self.task.evaluate([response])
-            bo.observe(w, reward)
+            bo.observe(weights, reward)
             responses.append(response)
-            print(f"[step {l + 1} sample {m + 1}] weights={weights.tolist()} rho={rho.item()} reward={reward}", flush=True)
+            print(f"[step {l + 1} sample {m + 1}] weights={weights.tolist()} reward={reward}", flush=True)
         return responses, bo.rewards
 
     def build_bo_prompts(self, examples: list[tuple[str, float]]) -> list[str]:
-        """Builds prompts in order of subset size, then lexicographic rank order."""
+        """Builds prompts for the hardcoded subsets available from examples."""
         return [
             self.task.prompt_with_rewards([examples[i][0] for i in group], [examples[i][1] for i in group])
             for group in self.prompt_groups
+            if max(group) < len(examples)
         ]
 
     def run(self):
-        """Samples one IID batch followed by BO over ranked example subsets."""
+        """Samples one IID batch followed by BO over the 5 hardcoded ranked example subsets."""
         L, M = self.config.L, self.config.M
         prompts = [self.task.prompt()] * M
-        t_start = time.time()
+        bo_prompts: list[str] | None = None
 
         for l in range(L):
-            if l == 0:
+            if bo_prompts is None:
                 responses = self.client.generate(prompts)
                 rewards = self.task.evaluate(responses)
             else:
-                responses, rewards = self.run_bo_step(l, prompts)
+                responses, rewards = self.run_bo_step(l, bo_prompts)
 
             dataset = [(response, reward) for response, reward in zip(responses, rewards) if math.isfinite(reward)]
 
             objective_evaluations = (l + 1) * M
             rewards = torch.tensor(rewards, dtype=torch.float64)
             self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards, extra={"step": l})
-            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses, prompts=prompts if l == 0 else [None] * M)
-            prompts = self.build_bo_prompts(self.select_in_contexts(dataset))
+            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards, responses=responses, prompts=prompts if bo_prompts is None else [None] * M)
+            bo_prompts = self.build_bo_prompts(self.select_in_contexts(dataset))
 
-            elapsed = time.time() - t_start
             print(
                 f"[step {l + 1:3d}/{L} | eval {objective_evaluations:5d}/{L * M}] "
                 f"batch_best={max((reward for _, reward in dataset), default=-math.inf):8.4f} best={self.log_best_so_far_rewards:8.4f} "
-                f"finite={len(dataset):3d}/{M} ({elapsed:.1f}s, {elapsed / objective_evaluations:.2f}s/eval)",
+                f"finite={len(dataset):3d}/{M}",
                 flush=True,
             )
 
@@ -233,7 +235,7 @@ if __name__ == "__main__":
     config_flags.DEFINE_config_file(
         "config",
         "config/bo.py",
-        "One IID batch followed by Bayesian optimization over all nonempty ranked example subsets.",
+        "One IID batch followed by Bayesian optimization over the 5 hardcoded ranked example subsets.",
     )
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)

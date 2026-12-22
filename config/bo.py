@@ -15,7 +15,7 @@ def get_config():
     config.N = 7    # number of prompts, 2**K - 1 for K ranked examples
 
     config.bo = ml_collections.ConfigDict()
-    config.bo.noise_variance = 0.0   # observation noise variance
+    config.bo.noise_variance = 0.5   # observation noise variance
     config.bo.num_candidates = 2000  # random candidates per LogEI maximization
     config.bo.num_starts = 10        # L-BFGS-B restarts per LogEI maximization
 
