@@ -121,11 +121,12 @@ class SGLangClient:
         with ThreadPoolExecutor(max_workers=len(all_sampling_params)) as pool:
             return list(pool.map(self.complete, [url] * len(all_sampling_params), all_sampling_params))
 
-    def generate(self, prompts: list[str]) -> list[str]:
+    def generate(self, prompts: list[str], sampling_params: dict | None = None) -> list[str]:
         """Samples one response per prompt.
 
         Args:
             prompts: The user messages.
+            sampling_params: SGLang sampling parameters overriding the client's, e.g. {"temperature": 0.0}.
 
         Returns:
             The responses in input order, including thinking when enabled.
@@ -133,8 +134,9 @@ class SGLangClient:
         Raises:
             RuntimeError: No worker is ready, or a request failed.
         """
+        params = {**self.sampling_params, **(sampling_params or {})}
         return self.complete_all("v1/chat/completions", [
-            {"messages": [{"role": "user", "content": prompt}], "separate_reasoning": False, **self.sampling_params}
+            {"messages": [{"role": "user", "content": prompt}], "separate_reasoning": False, **params}
             for prompt in prompts
         ])
 
