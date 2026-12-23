@@ -71,9 +71,13 @@ SSL_CERT_FILE = "$CONDA_PREFIX/ssl/cacert.pem"
 
 [tool.pixi.target.linux-64.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+CPLUS_INCLUDE_PATH = "$CONDA_PREFIX/targets/x86_64-linux/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+LIBRARY_PATH = "$CONDA_PREFIX/targets/x86_64-linux/lib:$CONDA_PREFIX/targets/x86_64-linux/lib/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 [tool.pixi.target.linux-aarch64.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/targets/sbsa-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+CPLUS_INCLUDE_PATH = "$CONDA_PREFIX/targets/sbsa-linux/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+LIBRARY_PATH = "$CONDA_PREFIX/targets/sbsa-linux/lib:$CONDA_PREFIX/targets/sbsa-linux/lib/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 ################# MatLLMSearch #################
 
