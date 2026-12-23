@@ -12,6 +12,8 @@ COPY --from=tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/t
 COPY --from=repo /pyproject.toml /pixi.lock ./
 RUN --mount=type=cache,target=/root/.cache pixi install --frozen
 
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+
 COPY --from=repo / ./
 
 CMD ["jobs/sglang-server.sh"]
