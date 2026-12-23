@@ -1,0 +1,27 @@
+import ml_collections
+
+
+def get_config():
+    config = ml_collections.ConfigDict()
+
+    config.seed = 0
+    config.run_name = "guide"
+    config.task = ml_collections.ConfigDict()
+    config.task.name = "nonlinear-oscillator-2"
+    config.task.concurrency = 64
+
+    config.L = 100  # total number of steps
+    config.N = 5    # number of recent distinct prompts to mix
+    config.E = 3    # number of in-context examples per prompt
+    config.M = 100  # number of new samples per step
+
+    config.model = ml_collections.ConfigDict()
+    config.model.name = "qwen-next-instruct"
+    config.model.max_new_tokens = 8192
+    config.model.enable_thinking = False
+    config.model.reasoning_effort = "medium"
+    config.model.sampling_params = {"temperature": 1.0, "top_p": 1.0, "top_k": -1, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
+
+    config.group_sampling_params = {"temperature": 0.0, "top_p": 1.0, "top_k": -1, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
+
+    return config
