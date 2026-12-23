@@ -140,13 +140,14 @@ class SGLangClient:
             for prompt in prompts
         ])
 
-    def group_generate(self, all_prompts: list[list[str]], all_weights: list[list[float]]) -> list[str]:
-        """Generates one response per group of prompts, each token sampled under SAMPLING_PARAMS from the product of
+    def group_generate(self, all_prompts: list[list[str]], all_weights: list[list[float]], sampling_params: dict | None = None) -> list[str]:
+        """Generates one response per group of prompts, each token sampled under sampling_params from the product of
         the group's distributions Π_k p_k^w_k.
 
         Args:
             all_prompts: Each group's user messages.
             all_weights: Each group's weights w_k, one per prompt.
+            sampling_params: SGLang sampling parameters overriding the client's, e.g. {"temperature": 0.0}.
 
         Returns:
             The responses in input order, including thinking when enabled.
@@ -154,9 +155,10 @@ class SGLangClient:
         Raises:
             RuntimeError: No worker is ready, or a request failed.
         """
+        params = {**self.sampling_params, **(sampling_params or {})}
         return self.complete_all("v1/chat/group_completions", [
             {"messages": [[{"role": "user", "content": prompt}] for prompt in prompts], "weights": weights,
-             **self.sampling_params}
+             **params}
             for prompts, weights in zip(all_prompts, all_weights, strict=True)
         ])
 

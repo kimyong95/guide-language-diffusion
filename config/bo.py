@@ -18,7 +18,7 @@ def get_config():
     config.M = config.get_ref("B") * config.get_ref("K")  # number of new samples per step
 
     config.bo = ml_collections.ConfigDict()
-    config.bo.noise_variance = 0.5   # observation noise variance
+    config.bo.noise_variance = 0.5  # observation noise variance
     config.bo.kappa = 2.0            # UCB exploration weight
     config.bo.num_candidates = 2000  # random candidates per UCB maximization
     config.bo.num_starts = 10        # Adam starts per UCB maximization
