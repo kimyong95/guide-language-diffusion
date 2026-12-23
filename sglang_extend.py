@@ -14,7 +14,7 @@ import uuid
 
 import torch
 from fastapi import Request
-from pydantic import BaseModel, Field, FiniteFloat, PositiveInt
+from pydantic import BaseModel, FiniteFloat, PositiveInt
 from sglang.srt.entrypoints.engine import Engine
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.layers.sampler import Sampler
@@ -208,60 +208,6 @@ class GroupEngine(Engine):
     """SGLang's Engine, its scheduler processes run by run_group_scheduler_process."""
 
     run_scheduler_process_func = staticmethod(run_group_scheduler_process)
-
-
-class GumbelLogitProcessor(CustomLogitProcessor):
-    """Reuses one vocabulary-indexed Gumbel vector throughout each completion."""
-
-    def __call__(self, logits, custom_param_list):
-        for row, params in zip(logits, custom_param_list, strict=True):
-            if "noise_tensor" not in params:
-                params["noise_tensor"] = torch.tensor(params["noise"], device=row.device, dtype=torch.float32)
-            noise = params["noise_tensor"]
-            scores = row.float() / params["temperature"]
-            k = params["top_k"]
-            if k > 0 or params["top_p"] < 1 or params["min_p"] > 0:
-                scores, ids = scores.topk(k if k > 0 else scores.numel())
-                probs = scores.softmax(0)
-                excluded = probs.cumsum(0) - probs >= params["top_p"]
-                excluded |= probs < params["min_p"] * probs[0]
-                scores.masked_fill_(excluded, -torch.inf)
-                noise = noise[ids]
-            else:
-                ids = None
-            winner = (scores + noise).argmax(0, keepdim=True)
-            row.fill_(-torch.inf).scatter_(0, winner if ids is None else ids[winner], 0.)
-        return logits
-
-
-class GumbelCompletionRequest(ChatCompletionRequest):
-    """Supply one finite Gumbel draw per model vocabulary ID, including padded IDs."""
-
-    gumbel_noise: list[FiniteFloat]
-    temperature: FiniteFloat = Field(default=1., gt=0)
-    top_k: int = -1
-    top_p: FiniteFloat = Field(default=1., gt=0, le=1)
-    min_p: FiniteFloat = Field(default=0., ge=0, le=1)
-
-
-async def gumbel_completions(request: GumbelCompletionRequest, raw_request: Request):
-    """Applies temperature and truncation before fixed Gumbel-Max at every step."""
-    from sglang.srt.entrypoints.http_server import openai_v1_chat_completions
-    chat = raw_request.app.state.openai_serving_chat
-    size = chat.tokenizer_manager.model_config.vocab_size
-    if len(request.gumbel_noise) != size:
-        return chat.create_error_response(f"gumbel_noise needs {size} values, got {len(request.gumbel_noise)}")
-    if request.top_k != -1 and not 1 <= request.top_k <= size:
-        return chat.create_error_response(f"top_k must be -1 or between 1 and {size}")
-    if request.n != 1:
-        return chat.create_error_response("One Gumbel vector requires n=1")
-
-    # Let SGLang apply penalties, then greedily take the processor's single winner.
-    request.custom_params = dict(noise=request.gumbel_noise, temperature=request.temperature,
-                                 top_k=request.top_k, top_p=request.top_p, min_p=request.min_p)
-    request.custom_logit_processor = GumbelLogitProcessor.to_str()
-    request.temperature, request.top_k, request.top_p, request.min_p = 0., 1, 1., 0.
-    return await openai_v1_chat_completions(request, raw_request)
 
 
 class GroupCompletionRequest(BaseModel, extra="forbid"):

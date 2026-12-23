@@ -43,7 +43,7 @@ SAMPLING_PARAMS = {
 class SGLangClient:
     """Sends each batch to one worker, as one concurrent request per prompt, or per group of prompts.
 
-    generate, gumbel_generate and group_generate sample under sampling_params, by default the model's SAMPLING_PARAMS
+    generate and group_generate sample under sampling_params, by default the model's SAMPLING_PARAMS
     of the mode enable_thinking picks.
     """
 
@@ -136,18 +136,6 @@ class SGLangClient:
         return self.complete_all("v1/chat/completions", [
             {"messages": [{"role": "user", "content": prompt}], "separate_reasoning": False, **self.sampling_params}
             for prompt in prompts
-        ])
-
-    def gumbel_vocab_size(self) -> int:
-        """Returns the worker's logit dimension, including padded vocabulary IDs."""
-        return self.get(f"{self.select_worker()}/v1/chat/gumbel_completions")["vocab_size"]
-
-    def gumbel_generate(self, prompt: str, noises: list[list[float]]) -> list[str]:
-        """Samples the same prompt concurrently with one fixed Gumbel vector per response."""
-        return self.complete_all("v1/chat/gumbel_completions", [
-            {"messages": [{"role": "user", "content": prompt}], "separate_reasoning": False,
-             "gumbel_noise": noise, **self.sampling_params}
-            for noise in noises
         ])
 
     def group_generate(self, all_prompts: list[list[str]], all_weights: list[list[float]]) -> list[str]:
