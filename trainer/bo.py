@@ -1,9 +1,9 @@
 """Searches for higher rewards by mixing the prompts of the latest steps.
 
 Every step builds one prompt from its batch's top config.E examples with distinct contexts and rewards, and keeps the
-config.N most recent distinct prompts with their examples' mean rewards r_i. Until there are config.N, a step samples
+config.N most recent distinct prompts. Until there are config.N, a step samples
 config.M IID responses from the most recent prompt, the task's prompt at first, like best-of-n. Afterwards, each BO step
-optimizes guide.md's β by UCB from the prior β_i = r̃_i across config.K batches of config.B responses, each sampled
+optimizes guide.md's β by UCB from the prior β ~ N(0, I) across config.K batches of config.B responses, each sampled
 from the product of the config.N prompts' distributions with the weights w* of β.
 
 Run python trainer/bo.py --config config/bo.py with a tag:server worker available.
@@ -68,20 +68,20 @@ def mixing_weights(beta: torch.Tensor) -> torch.Tensor:
 class BayesianOptimizer:
     """A GP optimizer maximizing UCB over unconstrained β ∈ R^N.
 
-    The GP has zero mean, unit variance and an RBF kernel of length scale 1, the scale of the prior β_i = r̃_i. Its
+    The GP has zero mean, unit variance and an RBF kernel of length scale 1, the scale of the prior β ~ N(0, I). Its
     targets Y are normalize_rewards of all rewards so far. UCB is maximized by Adam from the num_starts best of the
-    points so far and num_candidates draws from N(prior, I).
+    points so far and num_candidates draws from N(0, I).
     """
 
-    def __init__(self, prior: torch.Tensor, noise_variance: float, kappa: float, num_candidates: int, num_starts: int):
-        self.prior = prior
+    def __init__(self, N: int, noise_variance: float, kappa: float, num_candidates: int, num_starts: int):
+        self.N = N
         self.length_scale = 1.0
         self.noise_variance = noise_variance
         self.kappa = kappa
         self.num_candidates = num_candidates
         self.num_starts = num_starts
         self.rewards = []
-        self.X = prior.new_empty(0, len(prior))
+        self.X = torch.empty(0, N, dtype=torch.float64)
         self.Y = torch.empty(0, dtype=torch.float64)
 
     def rbf_kernel(self, X1: torch.Tensor, X2: torch.Tensor) -> torch.Tensor:
@@ -110,7 +110,7 @@ class BayesianOptimizer:
             v = torch.linalg.solve_triangular(L, k, upper=False)
             return mean + self.kappa * (1 - v.square().sum(0)).clamp_min(1e-12).sqrt()
 
-        candidates = torch.cat([X, self.prior + torch.randn(self.num_candidates, len(self.prior), dtype=X.dtype)])
+        candidates = torch.cat([X, torch.randn(self.num_candidates, self.N, dtype=X.dtype)])
         with torch.no_grad():
             starts = candidates[ucb(candidates).topk(min(self.num_starts, len(candidates))).indices]
         beta = starts.clone().requires_grad_()
@@ -128,12 +128,12 @@ class BayesianOptimizer:
         return beta_best
 
     def propose(self, size: int) -> torch.Tensor:
-        """Selects a batch by Kriging Believer, starting with the prior."""
+        """Selects a batch by Kriging Believer, starting with the prior mean 0."""
         n = len(self.X)
-        X = self.X.new_empty(n + size, len(self.prior))
+        X = self.X.new_empty(n + size, self.N)
         X[:n] = self.X
         for i in range(n, n + size):
-            X[i] = self.maximize_ucb(X[:i]) if i else self.prior
+            X[i] = self.maximize_ucb(X[:i]) if i else 0.0
         return X[n:].clone()
 
 
@@ -161,25 +161,22 @@ class Trainer(BaseTrainer):
             rewards.add(reward)
         return selected
 
-    def run_bo_step(self, l: int, recent_prompts: dict[str, float]) -> tuple[list[str], list[float]]:
+    def run_bo_step(self, l: int, recent_prompts: list[str]) -> tuple[list[str], list[float]]:
         """Generates and scores each batch before proposing the next one.
 
         Args:
             l: int, the step
-            recent_prompts: the N prompts, each mapped to its r_i
+            recent_prompts: the N prompts
 
         Returns:
             the M responses and their rewards
         """
-        prompts = list(recent_prompts)
-        r = torch.tensor(list(recent_prompts.values()), dtype=torch.float64)
-        std = r.std(unbiased=False)
-        bo = BayesianOptimizer((r - r.mean()) / std if std > 0 else torch.zeros_like(r), **self.config.bo)
+        bo = BayesianOptimizer(len(recent_prompts), **self.config.bo)
         responses = []
         for k in range(self.config.K):
             beta = bo.propose(self.config.B)
             weights = mixing_weights(beta)
-            batch = self.client.group_generate([prompts] * self.config.B, weights.tolist())
+            batch = self.client.group_generate([recent_prompts] * self.config.B, weights.tolist())
             rewards = self.task.evaluate(batch)
             bo.observe(beta, rewards)
             for i, (b, w, reward) in enumerate(zip(beta, weights, rewards, strict=True), k * self.config.B + 1):
@@ -191,14 +188,14 @@ class Trainer(BaseTrainer):
         """Runs BO over the N most recent distinct prompts once there are N, before that IID sampling from the most
         recent prompt."""
         L, M, N = self.config.L, self.config.M, self.config.N
-        recent_prompts: dict[str, float] = {}
+        recent_prompts: list[str] = []
 
         for l in range(L):
             if len(recent_prompts) == N:
                 responses, rewards = self.run_bo_step(l, recent_prompts)
                 prompts = [None] * M
             else:
-                prompts = [list(recent_prompts)[-1] if recent_prompts else self.task.prompt()] * M
+                prompts = [recent_prompts[-1] if recent_prompts else self.task.prompt()] * M
                 responses = self.client.generate(prompts)
                 rewards = self.task.evaluate(responses)
 
@@ -206,9 +203,9 @@ class Trainer(BaseTrainer):
             examples = self.select_in_contexts(dataset)
             if examples:
                 prompt = self.task.prompt_with_rewards([response for response, _ in examples], [reward for _, reward in examples])
-                recent_prompts.pop(prompt, None)
-                recent_prompts[prompt] = sum(reward for _, reward in examples) / len(examples)
-                recent_prompts = dict(list(recent_prompts.items())[-N:])
+                if prompt in recent_prompts:
+                    recent_prompts.remove(prompt)
+                recent_prompts = (recent_prompts + [prompt])[-N:]
 
             objective_evaluations = (l + 1) * M
             rewards = torch.tensor(rewards, dtype=torch.float64)
