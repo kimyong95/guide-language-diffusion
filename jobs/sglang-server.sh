@@ -24,9 +24,8 @@ server=$!
 # Join the tailnet only once SGLang is healthy, so clients never reach a closed port.
 until curl -sf -o /dev/null "http://127.0.0.1:$port/health"; do kill -0 $server; sleep 5; done
 
-until [[ -S $socket ]]; do kill -0 $tailscaled; sleep 1; done
 # Read from stdin so the key stays out of the process list.
-tailscale --socket="$socket" up --auth-key=file:/dev/stdin --hostname="$uid" --advertise-tags=tag:server <<<"$TS_AUTHKEY"
+tailscale --socket="$socket" up --auth-key=file:/dev/stdin --hostname="$uid" --advertise-tags=tag:server --timeout=60s <<<"$TS_AUTHKEY"
 tailscale --socket="$socket" serve --bg --yes --tcp=8080 "tcp://127.0.0.1:$port"
 
 wait -n
