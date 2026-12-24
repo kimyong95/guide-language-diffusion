@@ -1,12 +1,11 @@
 """Searches config.task.name's programs toward a higher reward by sequential conditioned sampling with config.model.name
 inside SGLang, no training, conditioning each step on the best responses of the latest step.
 
-The dataset is the responses of finite reward of the latest step that has any, with their rewards, empty at first.
 Every one of config.L steps samples config.M responses under the client's SAMPLING_PARAMS, all M in one generate call,
-and evaluates each once: each to the task's prompt while the dataset is empty, otherwise to its
-prompt_with_rewards using up to config.E examples with distinct contexts and distinct rewards,
-so every one of a step's config.M responses has the same prompt. A step without a response of finite reward keeps the
-dataset, so the next step selects from it again.
+and evaluates each once: each to the task's prompt before any finite response has been seen, otherwise to its
+prompt_with_rewards using the dataset's top 1 to config.E finite responses with distinct contexts and distinct
+rewards (used as-is without padding when fewer than config.E exist), so all config.M responses share the same prompt.
+A step without a response of finite reward keeps the previous finite dataset unchanged, just like SCS.
 
 Each step logs every reward and response to wandb, -inf and "" included.
 
@@ -46,17 +45,15 @@ class Trainer(BaseTrainer):
         return selected
 
     def run(self):
-        """Runs config.L steps of sampling config.M responses conditioned on the dataset, evaluating them and replacing
-        the dataset."""
+        """Runs config.L steps of sampling config.M responses, evaluating them and updating the dataset."""
         task, L, M = self.task, self.config.L, self.config.M
         dataset = []
         for l in range(L):
             if dataset:
                 examples = self.select_in_contexts(dataset)
-                prompt = task.prompt_with_rewards([r for r, _ in examples], [v for _, v in examples])
+                prompts = [task.prompt_with_rewards([r for r, _ in examples], [v for _, v in examples])] * M
             else:
-                prompt = task.prompt()
-            prompts = [prompt] * M
+                prompts = [task.prompt()] * M
             responses = self.client.generate(prompts)
             rewards = torch.tensor(task.evaluate(responses), dtype=torch.float64)
             dataset = [(response, reward) for response, reward in zip(responses, rewards.tolist()) if math.isfinite(reward)] or dataset

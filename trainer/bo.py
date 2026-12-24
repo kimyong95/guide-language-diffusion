@@ -1,11 +1,19 @@
 """Searches for higher rewards by mixing the prompts of the latest steps.
 
-Every step builds one prompt from its batch's top config.E examples with distinct contexts and rewards, and keeps the
-config.N most recent prompts whose best example's reward r_i is distinct from the kept prompts. Until there are
-config.N, a step samples config.M IID responses from the most recent prompt, the task's prompt at first, like
-best-of-n. Afterwards, each BO step implements bo.md: it optimizes the unconstrained tangent variable z ∈ R^(N - 2)
-around r̂ by UCB with prior z ~ N(0, I) and an RBF kernel on w*(z) with length scale √(N - 1/N), and greedily decodes
-each batch from the product of the prompts' distributions weighted by w*(z).
+Every step samples config.M = config.B * config.K responses, builds one prompt from the step's top config.E examples
+with distinct contexts and rewards, and keeps the config.N most recent prompts (starting with an empty pool),
+enrolling a new prompt only when its best example's reward strictly improves over the current pool's max. Until there
+are config.N prompts (at least config.N iterations), a step runs a best-of-n warmup step under the client's default
+sampling params—using the task's base prompt before any finite response has been seen, otherwise repeating the prompt
+built from the dataset's top 1 to config.E valid examples, keeping the previous finite dataset when a step has no
+finite responses—without recording those stochastic samples in the BO GPs. Once there are config.N prompts, each outer
+step implements bo.md: it hot-swaps prompts while retaining overlapping observations in a union weight space, then runs
+config.K BO updates of batch size config.B optimizing mixing weights w directly on the constraint ball
+B = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using two independent GPs (reward-GP + probit validity-GP) with a shared Chordal
+RBF kernel of length scale √(N - 1/N), standardized valid reward targets (routing lower outliers with z_MAD < -3.5 to
+invalid), and Constrained Thompson Sampling (SCBO) via Matheron's rule with Random Fourier Features (drawing random
+weights on B for the first BO batch), greedily decoding each batch (temperature = 0.0) from the product of the prompts'
+distributions weighted by w.
 
 Run python trainer/bo.py --config config/bo.py with a tag:server worker available.
 """
@@ -22,141 +30,301 @@ from trainer.base import BaseTrainer
 
 FLAGS = flags.FLAGS
 
+_LOG_SQRT_2PI = 0.5 * math.log(2.0 * math.pi)
+_NUM_RFF = 1024
 
-def normalize_rewards(rewards: list[float], z_min: float = -3.0) -> torch.Tensor:
-    """Returns rewards standardized over all observations, after clamping nonfinite rewards and lower outliers to z_min.
 
-    Args:
-        rewards: list (M) of float
-        z_min: float, the lowest z-score before recentering, also the threshold of a lower outlier in robust z-scores
+def normalize_rewards(rewards: list[float]) -> torch.Tensor:
+    """Standardizes valid rewards to zero mean and unit variance (zeros if empty or all tied)."""
+    r = torch.tensor(rewards, dtype=torch.float64)
+    if len(r) == 0:
+        return r
+    r = r - r.mean()
+    r_std = r.std(unbiased=False)
+    return r / r_std if r_std > 0 else r
+
+
+def filter_outlier(rewards: list[float], threshold: float = -3.5) -> torch.Tensor:
+    """Returns indices of finite lower-tail outliers with Modified Z-score z_MAD < threshold."""
+    r = torch.tensor(rewards, dtype=torch.float64)
+    is_finite = r.isfinite()
+    r_fin = r[is_finite]
+    if len(r_fin) < 3:
+        return torch.empty(0, dtype=torch.long)
+    med = torch.quantile(r_fin, 0.5)
+    mad = torch.quantile((r_fin - med).abs(), 0.5)
+    if mad <= 0.0:
+        return torch.empty(0, dtype=torch.long)
+    z_mad = 0.6745 * (r - med) / mad
+    return torch.where(is_finite & (z_mad < threshold))[0]
+
+
+def project_weights(v: torch.Tensor) -> torch.Tensor:
+    """Exact orthogonal projection Π_B(v) onto B = {w ∈ R^N : Σ w_i = 1, (1/N) Σ w_i² ≤ 1}."""
+    N = v.shape[-1]
+    radius = math.sqrt(N - 1.0 / N)
+    centered = v - v.mean(-1, keepdim=True)
+    scale = (radius / centered.norm(dim=-1, keepdim=True).clamp_min(1e-12)).clamp_max(1.0)
+    return 1.0 / N + centered * scale
+
+
+def sample_weights(num: int, N: int, dtype: torch.dtype) -> torch.Tensor:
+    """Samples points in B with uniform direction on the sphere and uniform radius in [0, √(N - 1/N)]."""
+    radius = math.sqrt(N - 1.0 / N)
+    direction = torch.randn(num, N, dtype=dtype)
+    direction = direction - direction.mean(-1, keepdim=True)
+    direction = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    radii = radius * torch.rand(num, 1, dtype=dtype)
+    return 1.0 / N + radii * direction
+
+
+def fit_laplace_probit(K: torch.Tensor, m_g: float, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fits the Laplace approximation for p(c | δ) = Π Φ(s_i (m_g + δ_i)), δ ~ N(0, K).
+
+    Uses damped Newton updates without inverting K (Rasmussen & Williams Algorithm 3.1).
 
     Returns:
-        (M) float64, zero mean and unit variance over all observations (zeros if constant)
+        (gamma, w): probit gradient s_i φ(z_i)/Φ(z_i) and negative Hessian diagonal at the mode
     """
-    r = torch.tensor(rewards, dtype=torch.float64)
-    finite = r.isfinite()
-    if not finite.any():
-        return torch.zeros_like(r)
-    median = r[finite].median()
-    robust_std = 1.4826 * (r[finite] - median).abs().median()
-    min_std = 1e-12 * median.abs().clamp(min=1.0)
-    inliers = r[finite & (r >= median + z_min * robust_std)]
-    while True:  # Dropping an outlier shrinks the std, which can reveal further ones.
-        mean, std = inliers.mean(), inliers.std(unbiased=False).clamp(min=min_std)
-        kept = inliers[(inliers - mean) / std >= z_min]
-        if len(kept) == len(inliers):
+    n = len(s)
+    Sigma = 0.5 * (K + K.T)
+    Sigma.diagonal().add_(1e-8)
+    a = torch.zeros(n, dtype=torch.float64)
+    delta = torch.zeros(n, dtype=torch.float64)
+    cur = torch.special.log_ndtr(s * (m_g + delta)).sum()
+
+    for _ in range(25):
+        z = s * (m_g + delta)
+        log_phi = -0.5 * z.square() - _LOG_SQRT_2PI
+        log_Phi = torch.special.log_ndtr(z)
+        lam = torch.exp((log_phi - log_Phi).clamp_max(700.0))
+        z_neg = z.clamp_max(-20.0)
+        w = torch.where(z > -20.0, lam * (z + lam), 1.0 - 1.0 / z_neg.square()).clamp(1e-12, 1.0)
+        gamma = s * lam
+
+        sw = w.sqrt()
+        B = sw[:, None] * Sigma * sw[None, :]
+        B = 0.5 * (B + B.T)
+        B.diagonal().add_(1.0)
+        L_B = torch.linalg.cholesky(B)
+
+        b = w * delta + gamma
+        Sb = Sigma @ b
+        a_new = b - sw * torch.cholesky_solve((sw * Sb)[:, None], L_B).flatten()
+        delta_new = Sigma @ a_new
+        delta_prev = delta
+        step = 1.0
+        for _ in range(10):
+            a_try = (1.0 - step) * a + step * a_new
+            delta_try = (1.0 - step) * delta + step * delta_new
+            val = torch.special.log_ndtr(s * (m_g + delta_try)).sum() - 0.5 * (delta_try * a_try).sum()
+            if val >= cur - 1e-12:
+                a, delta, cur = a_try, delta_try, val
+                break
+            step *= 0.5
+        if (delta - delta_prev).abs().max().item() < 1e-10:
             break
-        inliers = kept
-    y = torch.where(finite, (r - mean) / std, z_min).clamp(min=z_min)
-    y = y - y.mean()
-    y_std = y.std(unbiased=False)
-    return y / y_std if y_std > 0 else y
 
-
-def tangent_basis(r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Returns the zero-mean unit vector r̂ and an (N, N - 2) orthonormal basis Q orthogonal to 1 and r̂."""
-    centered = r - r.mean()
-    norm = centered.norm()
-    if norm == 0:
-        raise ValueError("Expected distinct r_i values")
-    r_hat = centered / norm
-    ones = torch.full((len(r), 1), 1.0 / math.sqrt(len(r)), dtype=r.dtype)
-    Q_full, _ = torch.linalg.qr(torch.cat([ones, r_hat[:, None]], dim=1), mode="complete")
-    return r_hat, Q_full[:, 2:]
+    z = s * (m_g + delta)
+    log_phi = -0.5 * z.square() - _LOG_SQRT_2PI
+    log_Phi = torch.special.log_ndtr(z)
+    lam = torch.exp((log_phi - log_Phi).clamp_max(700.0))
+    z_neg = z.clamp_max(-20.0)
+    w = torch.where(z > -20.0, lam * (z + lam), 1.0 - 1.0 / z_neg.square()).clamp(1e-12, 1.0)
+    return s * lam, w
 
 
 class BayesianOptimizer:
-    """A GP optimizer maximizing UCB over bo.md's tangent variable z ∈ R^(N - 2).
+    """An independent reward-GP + probit validity-GP optimizer using Constrained Thompson Sampling (SCBO) over B.
 
-    The GP has zero mean, unit variance and an RBF kernel on w*(z) with length scale √(N - 1/N). Its targets Y are
-    normalize_rewards of all rewards so far. UCB is maximized by Adam from the num_starts best of the points so far and
-    num_candidates draws from N(0, I).
+    Retained observations are stored by prompt identity so overlapping prompts carry information forward across
+    hot-swaps via the union-space Chordal RBF kernel. Reward f is fit on valid non-outlier observations with
+    standardized targets and noise variance σ_n²; validity g is fit on all observations (treating non-finite rewards
+    and lower outliers with z_MAD < -3.5 as invalid) with a Laplace-approximated probit likelihood and smoothed
+    empirical prior mean m_g. Each batch draws independent posterior paths via Matheron's rule with Random Fourier
+    Features and selects the best feasible candidate per path.
     """
 
-    def __init__(self, r: torch.Tensor, noise_variance: float, kappa: float, num_candidates: int, num_starts: int):
-        if len(r) < 3:
-            raise ValueError("N must be at least 3")
-        self.N = len(r)
-        self.dim = self.N - 2
-        self.alpha = 1.0 / math.sqrt(self.dim)
-        self.r_hat, self.Q = tangent_basis(r)
-        self.length_scale = math.sqrt(self.N - 1.0 / self.N)
+    def __init__(self, N: int, noise_variance: float, num_candidates: int):
+        if N < 2:
+            raise ValueError("N must be at least 2")
+        if num_candidates < 1:
+            raise ValueError("num_candidates must be at least 1")
+        self.N = N
+        self.length_scale = math.sqrt(N - 1.0 / N)
         self.noise_variance = noise_variance
-        self.kappa = kappa
         self.num_candidates = num_candidates
-        self.num_starts = num_starts
-        self.rewards = []
-        self.Z = torch.empty(0, self.dim, dtype=torch.float64)
-        self.W = torch.empty(0, self.N, dtype=torch.float64)
-        self.Y = torch.empty(0, dtype=torch.float64)
+        self.active_prompts: list[str] = []
+        self.obs_weights: list[dict[str, float]] = []
+        self.obs_rewards: list[float] = []
+        self.fit()
 
-    def weights(self, z: torch.Tensor) -> torch.Tensor:
-        """Maps z ∈ R^(..., N - 2) -> β(z) = r̂ + α Q z -> w*(z)."""
-        beta = self.r_hat + self.alpha * (z @ self.Q.T)
-        denom = (1.0 + (self.alpha ** 2) * z.square().sum(dim=-1, keepdim=True)).sqrt()
-        return 1.0 / self.N + math.sqrt(self.N - 1.0 / self.N) * beta / denom
+    def kernel(self, W1: torch.Tensor, W2: torch.Tensor, extra_sq: torch.Tensor | None = None) -> torch.Tensor:
+        dist_sq = (W1[:, None] - W2).square().sum(-1)
+        if extra_sq is not None:
+            dist_sq = dist_sq + extra_sq[:, None]
+        return torch.exp(-dist_sq / (2.0 * self.length_scale ** 2))
 
-    def rbf_kernel(self, W1: torch.Tensor, W2: torch.Tensor) -> torch.Tensor:
-        return torch.exp(-(W1[:, None] - W2).square().sum(-1) / (2.0 * self.length_scale ** 2))
+    def set_prompts(self, prompts: list[str]):
+        """Hot-swaps the active prompt set (1 ≤ d ≤ N), pruning zero-overlap observations and refitting both GPs."""
+        if not (1 <= len(prompts) <= self.N) or len(set(prompts)) != len(prompts):
+            raise ValueError(f"Expected 1 to {self.N} distinct prompts")
+        if prompts == self.active_prompts:
+            return
+        self.active_prompts = list(prompts)
+        active_set = set(self.active_prompts)
+        kept = [
+            (w_dict, reward)
+            for w_dict, reward in zip(self.obs_weights, self.obs_rewards, strict=True)
+            if any(prompt in active_set for prompt in w_dict)
+        ]
+        self.obs_weights = [w_dict for w_dict, _ in kept]
+        self.obs_rewards = [reward for _, reward in kept]
+        self.fit()
 
-    def observe(self, batch_z: torch.Tensor, rewards: list[float]):
-        """Records a batch of measured rewards and renormalizes all observations."""
-        if len(batch_z) != len(rewards):
-            raise ValueError("Expected one reward per z")
-        self.rewards.extend(float(reward) for reward in rewards)
-        self.Y = normalize_rewards(self.rewards)
-        self.Z = torch.cat([self.Z, batch_z])
-        self.W = torch.cat([self.W, self.weights(batch_z)])
+    def observe(self, batch_w: torch.Tensor, rewards: list[float]):
+        """Records a batch of measured rewards for the active prompts and refits both GPs."""
+        if not self.active_prompts:
+            raise ValueError("Active prompts must be set before observing")
+        if len(batch_w) != len(rewards) or batch_w.shape[-1] != len(self.active_prompts):
+            raise ValueError("Expected one weight vector of length len(active_prompts) per reward")
+        for w, reward in zip(batch_w, rewards, strict=True):
+            self.obs_weights.append({prompt: float(val) for prompt, val in zip(self.active_prompts, w.tolist(), strict=True) if val != 0.0})
+            self.obs_rewards.append(float(reward))
+        self.fit()
 
-    def maximize_ucb(self, Z: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
-        """Maximizes UCB with pending points included only in the posterior variance."""
-        n = len(self.rewards)
-        kernel = self.rbf_kernel(W, W)
-        kernel.diagonal().add_(self.noise_variance)
-        L = torch.linalg.cholesky(kernel)
-        alpha = torch.cholesky_solve(self.Y[:, None], L[:n, :n]).flatten() if n else self.Y
+    def fit(self):
+        """Rebuilds the union-space kernel and caches Cholesky factors for the reward-GP and validity-GP."""
+        d = len(self.active_prompts)
+        n = len(self.obs_rewards)
+        if n == 0:
+            self.W_union = torch.empty(0, d, dtype=torch.float64)
+            self.W_active = torch.empty(0, d, dtype=torch.float64)
+            self.evicted_sq = torch.empty(0, dtype=torch.float64)
+            self.K_all = torch.empty(0, 0, dtype=torch.float64)
+            self.valid_idx = torch.empty(0, dtype=torch.long)
+            self.Y_valid = torch.empty(0, dtype=torch.float64)
+            self.L_V = None
+            self.m_g = 0.0
+            self.gamma_g = torch.empty(0, dtype=torch.float64)
+            self.w_g = torch.empty(0, dtype=torch.float64)
+            self.L_B = None
+            return
 
-        def ucb(z):
-            k = self.rbf_kernel(W, self.weights(z))
-            mean = k[:n].T @ alpha
-            v = torch.linalg.solve_triangular(L, k, upper=False)
-            return mean + self.kappa * (1 - v.square().sum(0)).clamp_min(1e-12).sqrt()
+        # Active prompts occupy the first d columns so evicted weights slice cleanly.
+        prompt_to_col = {prompt: idx for idx, prompt in enumerate(self.active_prompts)}
+        for w_dict in self.obs_weights:
+            for prompt in w_dict:
+                prompt_to_col.setdefault(prompt, len(prompt_to_col))
+        W_union = torch.zeros(n, len(prompt_to_col), dtype=torch.float64)
+        for i, w_dict in enumerate(self.obs_weights):
+            for prompt, val in w_dict.items():
+                W_union[i, prompt_to_col[prompt]] = val
 
-        candidates = torch.cat([Z, torch.randn(self.num_candidates, self.dim, dtype=Z.dtype)])
-        with torch.no_grad():
-            starts = candidates[ucb(candidates).topk(min(self.num_starts, len(candidates))).indices]
-        z = starts.clone().requires_grad_()
-        optimizer = torch.optim.Adam([z], lr=0.1, maximize=True)
-        best = -math.inf
-        for _ in range(30):
-            optimizer.zero_grad()
-            values = ucb(z)
-            value, index = values.detach().max(0)
-            if value.item() > best:
-                best = value.item()
-                z_best = z[index].detach().clone()
-            values.sum().backward()
-            optimizer.step()
-        return z_best
+        self.W_union = W_union
+        self.W_active = W_union[:, :d]
+        self.evicted_sq = W_union[:, d:].square().sum(-1)
+        K_all = self.kernel(W_union, W_union)
+        self.K_all = 0.5 * (K_all + K_all.T)
+
+        is_valid = torch.tensor([math.isfinite(r) for r in self.obs_rewards], dtype=torch.bool)
+        is_valid[filter_outlier(self.obs_rewards)] = False
+        self.valid_idx = torch.where(is_valid)[0]
+        n_v = len(self.valid_idx)
+
+        # Reward-GP on valid observations only.
+        if n_v > 0:
+            self.Y_valid = normalize_rewards([self.obs_rewards[i] for i in self.valid_idx.tolist()])
+            S_V = self.K_all[self.valid_idx][:, self.valid_idx] + self.noise_variance * torch.eye(n_v, dtype=torch.float64)
+            self.L_V = torch.linalg.cholesky(0.5 * (S_V + S_V.T))
+        else:
+            self.Y_valid = torch.empty(0, dtype=torch.float64)
+            self.L_V = None
+
+        # Validity-GP on all observations with smoothed empirical probit prior mean.
+        p_hat = (n_v + 0.5) / (n + 1.0)
+        self.m_g = 2.0 * torch.erfinv(torch.tensor(2.0 * p_hat - 1.0, dtype=torch.float64)).item()
+        s = torch.where(is_valid, 1.0, -1.0).to(torch.float64)
+        self.gamma_g, self.w_g = fit_laplace_probit(self.K_all, self.m_g, s)
+
+        Sigma = self.K_all.clone()
+        Sigma.diagonal().add_(1e-8)
+        sw = self.w_g.sqrt()
+        B = sw[:, None] * Sigma * sw[None, :]
+        B = 0.5 * (B + B.T)
+        B.diagonal().add_(1.0)
+        self.L_B = torch.linalg.cholesky(B)
 
     def propose(self, size: int) -> torch.Tensor:
-        """Selects a batch by Kriging Believer, starting with the prior mean 0."""
-        n = len(self.Z)
-        Z = self.Z.new_empty(n + size, self.dim)
-        W = self.W.new_empty(n + size, self.N)
-        Z[:n] = self.Z
-        W[:n] = self.W
-        for i in range(n, n + size):
-            Z[i] = self.maximize_ucb(Z[:i], W[:i]) if i else 0.0
-            W[i] = self.weights(Z[i])
-        return Z[n:].clone()
+        """Selects a batch by Constrained Thompson Sampling (SCBO) via Matheron's rule with Random Fourier Features."""
+        d = len(self.active_prompts)
+        n = len(self.obs_rewards)
+        n_v = len(self.valid_idx)
+        if n == 0:
+            return sample_weights(size, d, torch.float64)
+
+        # Local perturbations around top/observed points (suited for short length scales) + global draws in B_d.
+        n_local = self.num_candidates // 2
+        n_global = self.num_candidates - n_local
+        n_top = n_local // 2
+        n_obs = n_local - n_top
+        if n_v > 0:
+            top_pool = self.valid_idx[self.Y_valid.topk(min(n_v, 20)).indices]
+            obs_pool = self.valid_idx
+        else:
+            top_pool = torch.arange(n)
+            obs_pool = torch.arange(n)
+        idx = torch.cat([
+            top_pool[torch.randint(len(top_pool), (n_top,))],
+            obs_pool[torch.randint(len(obs_pool), (n_obs,))],
+        ])
+        base = project_weights(self.W_active[idx])
+        std = self.length_scale * (0.05 + 0.45 * torch.rand(n_local, 1, dtype=torch.float64))
+        W_local = project_weights(base + std * torch.randn(n_local, d, dtype=torch.float64))
+        W_cand = torch.cat([W_local, sample_weights(n_global, d, torch.float64)], dim=0)
+
+        k_A = self.kernel(self.W_active, W_cand, self.evicted_sq)
+        P_all = self.W_union.shape[1]
+        scale_rff = math.sqrt(2.0 / _NUM_RFF)
+
+        # Validity-GP posterior path draws.
+        omega_g = torch.randn(P_all, _NUM_RFF, dtype=torch.float64) / self.length_scale
+        phase_g = 2.0 * math.pi * torch.rand(_NUM_RFF, dtype=torch.float64)
+        phi_obs_g = scale_rff * torch.cos(self.W_union @ omega_g + phase_g)
+        phi_cand_g = scale_rff * torch.cos(W_cand @ omega_g[:d] + phase_g)
+        theta_g = torch.randn(_NUM_RFF, size, dtype=torch.float64)
+        z_g = torch.randn(n, size, dtype=torch.float64)
+        sw = self.w_g.sqrt()
+        v_g = sw[:, None] * torch.cholesky_solve(sw[:, None] * (phi_obs_g @ theta_g) + z_g, self.L_B)
+        mu_g = self.m_g + k_A.T @ self.gamma_g
+        g_samp = mu_g[:, None] + phi_cand_g @ theta_g - k_A.T @ v_g
+
+        if n_v == 0:
+            return W_cand[g_samp.argmax(dim=0)].clone()
+
+        # Reward-GP posterior path draws.
+        omega_f = torch.randn(P_all, _NUM_RFF, dtype=torch.float64) / self.length_scale
+        phase_f = 2.0 * math.pi * torch.rand(_NUM_RFF, dtype=torch.float64)
+        phi_obs_f = scale_rff * torch.cos(self.W_union[self.valid_idx] @ omega_f + phase_f)
+        phi_cand_f = scale_rff * torch.cos(W_cand @ omega_f[:d] + phase_f)
+        theta_f = torch.randn(_NUM_RFF, size, dtype=torch.float64)
+        eps_f = math.sqrt(self.noise_variance) * torch.randn(n_v, size, dtype=torch.float64)
+        v_f = torch.cholesky_solve(self.Y_valid[:, None] - phi_obs_f @ theta_f - eps_f, self.L_V)
+        f_samp = phi_cand_f @ theta_f + k_A[self.valid_idx].T @ v_f
+
+        # SCBO constrained selection: maximize f^(b) over feasible {g^(b) > 0}, else maximize g^(b).
+        feasible = g_samp > 0.0
+        has_feasible = feasible.any(dim=0)
+        f_masked = torch.where(feasible, f_samp, -math.inf)
+        best_idx = torch.where(has_feasible, f_masked.argmax(dim=0), g_samp.argmax(dim=0))
+        return W_cand[best_idx].clone()
 
 
 class Trainer(BaseTrainer):
 
     def __init__(self, config):
-        if config.N < 3 or config.B < 1 or config.K < 1 or config.E < 1:
-            raise ValueError("N must be at least 3, and B, K and E must be positive")
+        if config.N < 2 or config.B < 1 or config.K < 1 or config.E < 1:
+            raise ValueError("N must be at least 2, and B, K and E must be positive")
         super().__init__(config)
 
     def select_in_contexts(self, dataset: list[tuple[str, float]]) -> list[tuple[str, float]]:
@@ -176,64 +344,78 @@ class Trainer(BaseTrainer):
             rewards.add(reward)
         return selected
 
-    def run_bo_step(self, l: int, recent_prompts: dict[float, str]) -> tuple[list[str], list[float]]:
-        """Generates and scores each batch before proposing the next one.
+    def run_best_of_n_step(self, dataset: list[tuple[str, float]]) -> tuple[list[str], list[str], list[float]]:
+        """Runs one best-of-n warmup step using dataset's top <= E valid examples, or the base prompt if none."""
+        task, M = self.task, self.config.M
+        if dataset:
+            examples = self.select_in_contexts(dataset)
+            prompts = [task.prompt_with_rewards([r for r, _ in examples], [v for _, v in examples])] * M
+        else:
+            prompts = [task.prompt()] * M
+        responses = self.client.generate(prompts)
+        rewards = task.evaluate(responses)
+        return prompts, responses, rewards
+
+    def run_bo_step(self, l: int, bo: BayesianOptimizer, prompts: list[str]) -> tuple[list[str], list[float]]:
+        """Hot-swaps prompts if changed, then runs K BO updates of batch size B before returning all M results.
 
         Args:
-            l: int, the step
-            recent_prompts: the N prompts keyed by their distinct best example rewards r_i
+            l: int, the outer step
+            bo: persistent BayesianOptimizer carrying overlapping observations forward
+            prompts: the N active prompts
 
         Returns:
-            the M responses and their rewards
+            the M responses and their rewards for this step
         """
-        r = torch.tensor(list(recent_prompts.keys()), dtype=torch.float64)
-        prompts = list(recent_prompts.values())
-        bo = BayesianOptimizer(r, **self.config.bo)
+        bo.set_prompts(prompts)
         responses = []
+        step_rewards = []
         for k in range(self.config.K):
-            z = bo.propose(self.config.B)
-            weights = bo.weights(z)
+            weights = bo.propose(self.config.B)
             batch = self.client.group_generate([prompts] * self.config.B, weights.tolist(), sampling_params={"temperature": 0.0})
             rewards = self.task.evaluate(batch)
-            bo.observe(z, rewards)
-            for i, (z_i, w, reward) in enumerate(zip(z, weights, rewards, strict=True), k * self.config.B + 1):
-                print(f"[step {l + 1} sample {i}] z={z_i.tolist()} weights={w.tolist()} reward={reward}", flush=True)
+            bo.observe(weights, rewards)
+            for i, (w, reward) in enumerate(zip(weights, rewards, strict=True), k * self.config.B + 1):
+                print(f"[step {l + 1} sample {i}] weights={w.tolist()} reward={reward}", flush=True)
             responses.extend(batch)
-        return responses, bo.rewards
+            step_rewards.extend(rewards)
+        return responses, step_rewards
 
     def run(self):
-        """Runs BO over the N most recent prompts with distinct best rewards r_i once there are N, before that IID
-        sampling from the most recent prompt."""
-        L, M, N = self.config.L, self.config.M, self.config.N
+        """Runs best-of-n warmup steps (for at least N iterations) until N prompts are enrolled, then runs BO over
+        the N most recent prompts, enrolling a new prompt only when its best example's reward strictly improves over
+        the current pool's max."""
+        task, L, M, N = self.task, self.config.L, self.config.M, self.config.N
         recent_prompts: dict[float, str] = {}
+        dataset: list[tuple[str, float]] = []
+        bo = BayesianOptimizer(N, **self.config.bo)
 
         for l in range(L):
-            if len(recent_prompts) == N:
-                responses, rewards = self.run_bo_step(l, recent_prompts)
+            active_prompts = list(recent_prompts.values())
+            if len(active_prompts) >= N:
+                responses, rewards = self.run_bo_step(l, bo, active_prompts)
                 prompts = [None] * M
             else:
-                prompts = [list(recent_prompts.values())[-1] if recent_prompts else self.task.prompt()] * M
-                responses = self.client.generate(prompts)
-                rewards = self.task.evaluate(responses)
+                prompts, responses, rewards = self.run_best_of_n_step(dataset)
 
-            dataset = [(response, reward) for response, reward in zip(responses, rewards) if math.isfinite(reward)]
-            examples = self.select_in_contexts(dataset)
-            if examples:
-                r_i = examples[0][1]
-                if r_i not in recent_prompts:
-                    prompt = self.task.prompt_with_rewards([response for response, _ in examples], [reward for _, reward in examples])
-                    recent_prompts[r_i] = prompt
-                    recent_prompts = dict(list(recent_prompts.items())[-N:])
+            step_dataset = [(response, reward) for response, reward in zip(responses, rewards) if math.isfinite(reward)]
+            dataset = step_dataset or dataset
+            examples = self.select_in_contexts(step_dataset)
+            if examples and examples[0][1] > max(recent_prompts, default=-math.inf):
+                prompt = task.prompt_with_rewards([response for response, _ in examples], [reward for _, reward in examples])
+                recent_prompts[examples[0][1]] = prompt
+                recent_prompts = dict(list(recent_prompts.items())[-N:])
 
             objective_evaluations = (l + 1) * M
             rewards_tensor = torch.tensor(rewards, dtype=torch.float64)
-            self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards_tensor, extra={"step": l})
+            extra = {"step": l, "bo-history": len(bo.obs_rewards)}
+            self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards_tensor, extra=extra)
             self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards_tensor, responses=responses, prompts=prompts)
 
             print(
                 f"[step {l + 1:3d}/{L} | eval {objective_evaluations:5d}/{L * M}] "
-                f"batch_best={max((reward for _, reward in dataset), default=-math.inf):8.4f} best={self.log_best_so_far_rewards:8.4f} "
-                f"finite={len(dataset):3d}/{M}",
+                f"batch_best={max((reward for _, reward in step_dataset), default=-math.inf):8.4f} best={self.log_best_so_far_rewards:8.4f} "
+                f"finite={len(step_dataset):3d}/{M} hist={len(bo.obs_rewards)}",
                 flush=True,
             )
 
@@ -244,7 +426,7 @@ if __name__ == "__main__":
     config_flags.DEFINE_config_file(
         "config",
         "config/bo.py",
-        "Bayesian optimization of tangent variable z over the most recent prompts with distinct best rewards.",
+        "Bayesian optimization of mixing weights w over the most recent prompts with distinct best rewards.",
     )
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)
