@@ -26,6 +26,5 @@ def get_config():
     config.model.max_new_tokens = 8192
     config.model.enable_thinking = False
     config.model.reasoning_effort = "medium"
-    config.model.sampling_params = {"temperature": 1.0, "top_p": 1.0, "top_k": -1, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
 
     return config
