@@ -35,18 +35,16 @@ class ScsTask:
     PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
 
-        Analyze the problem and describe your approach.
-        Then provide your final solution in exactly one Python code block without comments or docstrings.
+        Write your solution in a Python code block.
     """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
 
-        Here are some candidate results from previous attempts:
+        Here are some example solutions from previous attempts, please improve on them:
 
         {item}
 
-        Analyze the problem and the previous attempts, and describe your proposed improvement.
-        Then provide your final solution in exactly one Python code block without comments or docstrings.
+        Based on the example solutions above, propose an improved solution to the problem.
     """)
     IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
         # Solution {index}:
@@ -67,7 +65,7 @@ class ScsTask:
         self.problem = getattr(importlib.import_module(f"{module_name}.problem"), config["problem_class"])(config)
         self.evaluator = getattr(importlib.import_module(f"{module_name}.evaluator"), config["evaluator_class"])(config)
         self.problem.params["max_execution_time"] = self.MAX_EXECUTION_TIME
-        self.instruction = self.problem.generate_instruction().replace("Please only supply the code for", "In the block, define only")
+        self.instruction = self.problem.generate_instruction()
         self.reward_sign = -1 if config.get("lower_is_better", True) else 1
 
     def prompt(self) -> str:
@@ -90,7 +88,7 @@ class ScsTask:
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
             in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=self.reward_sign * reward, code=self.extract_in_context(response)))
-        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))  # The paper leaves two blank lines between solutions.
+        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))  # The paper leaves two blank lines between solutions.
 
     def extract_in_context(self, response: str) -> str | None:
         """The response's last code block, its python tag dropped, dedented, stripped; None without one."""

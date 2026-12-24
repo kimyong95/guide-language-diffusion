@@ -51,18 +51,16 @@ class SymbolicRegression:
     PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
 
-        Analyze the problem and describe your approach.
-        Then provide your final solution in exactly one Python code block without comments or docstrings.
+        Write your solution in a Python code block.
     """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
 
-        Here are some candidate results from previous attempts:
+        Here are some example solutions from previous attempts, please improve on them:
 
         {item}
 
-        Analyze the problem and the previous attempts, and describe your proposed improvement.
-        Then provide your final solution in exactly one Python code block without comments or docstrings.
+        Based on the example solutions above, propose an improved solution to the problem.
     """)
     IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
         # Solution {index}:
@@ -129,7 +127,7 @@ class SymbolicRegression:
         in_contexts = []
         for i, (reward, response) in enumerate(zip(rewards, responses), 1):
             in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, code=self.extract_in_context(response)))
-        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.instruction, item="\n\n\n".join(in_contexts))
+        return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
 
     def extract_in_context(self, response: str) -> str | None:
         """Returns the last code block stripped of its python tag, dedented, or None without code."""

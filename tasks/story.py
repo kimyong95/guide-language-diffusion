@@ -33,7 +33,7 @@ class Story:
 
         {item}
 
-        Please now provide your new, better solution.
+        Based on the example solutions above, propose an improved solution to the problem.
     """)
     IN_CONTEXT_ITEM_TEMPLATE = inspect.cleandoc("""
         # Solution {index}:
