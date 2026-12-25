@@ -17,7 +17,8 @@ dependencies = [
     "numpy",
     "scipy",
     "scikit-learn",
-
+    "botorch",
+    
     # code_evo_simple_baselines
     "psutil",
 
