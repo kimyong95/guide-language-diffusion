@@ -1,19 +1,20 @@
 """Searches for higher rewards by mixing the prompts of the latest steps.
 
 Every step samples config.M = config.B * config.K responses, builds one prompt from the step's top config.E examples
-with distinct contexts and rewards, and keeps the config.N most recent distinct prompts (starting seeded with the
-task's base prompt). While accumulating fewer than config.N prompts, a step runs a best-of-n warmup step under the
-client's default sampling params—using the task's base prompt before any finite response has been seen, otherwise
-repeating the prompt built from the dataset's top 1 to config.E valid examples, keeping the previous finite dataset when
-a step has no finite responses—always enrolling each new distinct prompt without recording those stochastic samples in
-the BO GPs. Once there are config.N prompts, each outer step implements bo.md: it hot-swaps prompts while retaining
-overlapping observations in a union weight space, then runs config.K BO updates of batch size config.B optimizing mixing
-weights w directly on the constraint ball B = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using two independent GPs
-(reward-GP + probit validity-GP) with a shared Chordal RBF kernel of length scale √(N - 1/N), standardized valid reward
-targets (routing lower outliers with z_MAD < -3.5 to invalid), and Constrained Thompson Sampling (SCBO) via Matheron's
-rule with Random Fourier Features (drawing random weights on B for the first BO batch), greedily decoding each batch
-(temperature = 0.0) from the product of the prompts' distributions weighted by w, and enrolls a new prompt (evicting
-the oldest) only when its best example's reward strictly improves over the current pool's max.
+with distinct contexts and rewards, and keeps the config.N most recent distinct prompts (starting with an empty pool).
+While accumulating fewer than config.N prompts, a step runs a best-of-n warmup step under the client's default sampling
+params—using the task's base prompt before any finite response has been seen, otherwise repeating the prompt built from
+the dataset's top 1 to config.E valid examples, keeping the previous finite dataset when a step has no finite
+responses—always enrolling each new distinct prompt (sorted ascending by best reward, without recording those
+stochastic samples in the BO GPs). Once there are config.N prompts, each outer step implements bo.md: it hot-swaps
+prompts while retaining overlapping observations in a union weight space, then runs config.K BO updates of batch size
+config.B optimizing mixing weights w directly on the constraint ball B = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using two
+independent GPs (reward-GP + probit validity-GP) with a shared Chordal RBF kernel of length scale √(N - 1/N),
+standardized valid reward targets (routing lower outliers with z_MAD < -3.5 to invalid), and Constrained Thompson
+Sampling (SCBO) via Matheron's rule with Random Fourier Features (drawing random weights on B for the first BO batch),
+greedily decoding each batch (temperature = 0.0) from the product of the prompts' distributions weighted by w, and
+enrolls a new prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly improves over the
+current pool's max.
 
 Run python trainer/bo.py --config config/bo.py with a tag:server worker available.
 """
@@ -382,12 +383,12 @@ class Trainer(BaseTrainer):
         return responses, step_rewards
 
     def run(self):
-        """Runs best-of-n warmup steps seeded with task.prompt(), always enrolling each distinct prompt while
-        len(recent_prompts) < N. Once N prompts are enrolled, runs BO over the N most recent distinct prompts,
-        enrolling a new prompt (evicting the oldest) only when its best example's reward strictly improves over
-        the current pool's max."""
+        """Runs best-of-n warmup steps (starting with an empty pool), always enrolling each distinct prompt sorted
+        ascending by best reward while len(recent_prompts) < N. Once N prompts are enrolled, runs BO over the N active
+        prompts, enrolling a new prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly
+        improves over the current pool's max."""
         task, L, M, N = self.task, self.config.L, self.config.M, self.config.N
-        recent_prompts: dict[str, float] = {task.prompt(): -math.inf}
+        recent_prompts: dict[str, float] = {}
         dataset: list[tuple[str, float]] = []
         bo = BayesianOptimizer(N, **self.config.bo)
 
@@ -406,7 +407,7 @@ class Trainer(BaseTrainer):
                 prompt = task.prompt_with_rewards([response for response, _ in examples], [reward for _, reward in examples])
                 if prompt not in recent_prompts:
                     recent_prompts[prompt] = examples[0][1]
-                    recent_prompts = dict(list(recent_prompts.items())[-N:])
+                    recent_prompts = dict(sorted(recent_prompts.items(), key=lambda item: item[1])[-N:])
 
             objective_evaluations = (l + 1) * M
             rewards_tensor = torch.tensor(rewards, dtype=torch.float64)

@@ -14,6 +14,9 @@ from tasks.scs import (
     FirstAutocorrelationInequality,
     SecondAutocorrelationInequality,
     ErdosMinimumOverlap,
+    UncertaintyInequality,
+    HeilbronnTriangles,
+    MaxMinDistanceRatio,
 )
 from tasks.story import Story
 from tasks.docking import Docking, Docking3PBL, Docking2RGP, Docking3EML
@@ -37,6 +40,9 @@ TASKS_CLS = {
     "first-autocorrelation-inequality": FirstAutocorrelationInequality,
     "second-autocorrelation-inequality": SecondAutocorrelationInequality,
     "erdos-minimum-overlap": ErdosMinimumOverlap,
+    "uncertainty-inequality": UncertaintyInequality,
+    "heilbronn-triangles": HeilbronnTriangles,
+    "max-min-distance-ratio": MaxMinDistanceRatio,
     "story": Story,
     "docking-3pbl": Docking3PBL,
     "docking-2rgp": Docking2RGP,

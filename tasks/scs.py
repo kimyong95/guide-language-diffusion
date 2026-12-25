@@ -156,3 +156,21 @@ class ErdosMinimumOverlap(ScsTask):
     constant, 2/n times the largest correlation of h with 1 - h."""
 
     PROBLEM_NAME = "short/combinatorics/min_overlap"
+
+
+class UncertaintyInequality(ScsTask):
+    """Hermite polynomial coefficients for the smallest upper bound of the uncertainty inequality constant."""
+
+    PROBLEM_NAME = "short/analysis/uncert_ineq"
+
+
+class HeilbronnTriangles(ScsTask):
+    """11 points inside a fixed equilateral triangle (normalised to unit area) for the largest smallest triangle area."""
+
+    PROBLEM_NAME = "short/geometry/heilbronn_triangles"
+
+
+class MaxMinDistanceRatio(ScsTask):
+    """16 points in R² for the smallest squared ratio between maximum and minimum pairwise distances."""
+
+    PROBLEM_NAME = "short/geometry/maxmin_dist_ratio"
