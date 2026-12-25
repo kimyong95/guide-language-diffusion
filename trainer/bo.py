@@ -8,13 +8,14 @@ the dataset's top 1 to config.E valid examples, keeping the previous finite data
 responses—always enrolling each new distinct prompt (sorted ascending by best reward, without recording those
 stochastic samples in the BO GPs). Once there are config.N prompts, each outer step implements bo.md: it hot-swaps
 prompts while retaining overlapping observations in a union weight space, then runs config.K BO updates of batch size
-config.B optimizing mixing weights w directly on the constraint ball B = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using two
-independent GPs (reward-GP + probit validity-GP) with a shared Chordal RBF kernel of length scale √(N - 1/N),
-standardized valid reward targets (routing lower outliers with z_MAD < -3.5 to invalid), and Constrained Thompson
-Sampling (SCBO) via Matheron's rule with Random Fourier Features (drawing random weights on B for the first BO batch),
-greedily decoding each batch (temperature = 0.0) from the product of the prompts' distributions weighted by w, and
-enrolls a new prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly improves over the
-current pool's max.
+config.B optimizing mixing weights w directly on the constraint ball B = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using
+BoTorch's SingleTaskGP (reward-GP, exact MLL) and SingleTaskVariationalGP with BernoulliLikelihood (probit validity-GP,
+variational ELBO) sharing isotropic RBF kernels with BoTorch's dimension-scaled LogNormal lengthscale prior,
+Standardize(m=1) outcome normalization (routing lower outliers to invalid via MAD with MeanAD fallback), and
+Soft-weighted Thompson Sampling via draw_matheron_paths (drawing random weights on B for the first BO batch), greedily
+decoding each batch (temperature = 0.0) from the product of the prompts' distributions weighted by w, and enrolls a new
+prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly improves over the current pool's
+max.
 
 Run python trainer/bo.py --config config/bo.py with a tag:server worker available.
 """
@@ -23,41 +24,46 @@ import math
 import sys
 
 import torch
+import torch.nn.functional as F
 import wandb
 from absl import flags
+from botorch.fit import fit_gpytorch_mll
+from botorch.models import SingleTaskGP, SingleTaskVariationalGP
+from botorch.models.transforms.outcome import Standardize
+from botorch.models.utils.gpytorch_modules import get_gaussian_likelihood_with_lognormal_prior
+from botorch.sampling.pathwise import draw_matheron_paths
+from gpytorch.constraints import GreaterThan
+from gpytorch.kernels import RBFKernel
+from gpytorch.likelihoods import BernoulliLikelihood
+from gpytorch.mlls import ExactMarginalLogLikelihood, VariationalELBO
+from gpytorch.priors import LogNormalPrior
 from ml_collections import config_flags
 
 from trainer.base import BaseTrainer
 
 FLAGS = flags.FLAGS
 
-_LOG_SQRT_2PI = 0.5 * math.log(2.0 * math.pi)
-_NUM_RFF = 1024
-
-
-def normalize_rewards(rewards: list[float]) -> torch.Tensor:
-    """Standardizes valid rewards to zero mean and unit variance (zeros if empty or all tied)."""
-    r = torch.tensor(rewards, dtype=torch.float64)
-    if len(r) == 0:
-        return r
-    r = r - r.mean()
-    r_std = r.std(unbiased=False)
-    return r / r_std if r_std > 0 else r
-
 
 def filter_outlier(rewards: list[float], threshold: float = -3.5) -> torch.Tensor:
-    """Returns indices of finite lower-tail outliers with Modified Z-score z_MAD < threshold."""
+    """Returns indices of finite lower-tail outliers using Modified Z-score (MAD with MeanAD fallback)."""
     r = torch.tensor(rewards, dtype=torch.float64)
     is_finite = r.isfinite()
     r_fin = r[is_finite]
     if len(r_fin) < 3:
         return torch.empty(0, dtype=torch.long)
     med = torch.quantile(r_fin, 0.5)
-    mad = torch.quantile((r_fin - med).abs(), 0.5)
-    if mad <= 0.0:
-        return torch.empty(0, dtype=torch.long)
-    z_mad = 0.6745 * (r - med) / mad
-    return torch.where(is_finite & (z_mad < threshold))[0]
+    abs_dev = (r_fin - med).abs()
+    tol = 1e-12 * max(1.0, med.abs().item())
+    mad = torch.quantile(abs_dev, 0.5)
+    if mad > tol:
+        scale = mad / 0.6745
+    else:
+        mean_ad = abs_dev.mean()
+        if mean_ad <= tol:
+            return torch.empty(0, dtype=torch.long)
+        scale = math.sqrt(math.pi / 2.0) * mean_ad
+    z_score = (r - med) / scale
+    return torch.where(is_finite & (z_score < threshold))[0]
 
 
 def project_weights(v: torch.Tensor) -> torch.Tensor:
@@ -79,97 +85,52 @@ def sample_weights(num: int, N: int, dtype: torch.dtype) -> torch.Tensor:
     return 1.0 / N + radii * direction
 
 
-def fit_laplace_probit(K: torch.Tensor, m_g: float, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fits the Laplace approximation for p(c | δ) = Π Φ(s_i (m_g + δ_i)), δ ~ N(0, K).
-
-    Uses damped Newton updates without inverting K (Rasmussen & Williams Algorithm 3.1).
-
-    Returns:
-        (gamma, w): probit gradient s_i φ(z_i)/Φ(z_i) and negative Hessian diagonal at the mode
-    """
-    n = len(s)
-    Sigma = 0.5 * (K + K.T)
-    Sigma.diagonal().add_(1e-8)
-    a = torch.zeros(n, dtype=torch.float64)
-    delta = torch.zeros(n, dtype=torch.float64)
-    cur = torch.special.log_ndtr(s * (m_g + delta)).sum()
-
-    for _ in range(25):
-        z = s * (m_g + delta)
-        log_phi = -0.5 * z.square() - _LOG_SQRT_2PI
-        log_Phi = torch.special.log_ndtr(z)
-        lam = torch.exp((log_phi - log_Phi).clamp_max(700.0))
-        z_neg = z.clamp_max(-20.0)
-        w = torch.where(z > -20.0, lam * (z + lam), 1.0 - 1.0 / z_neg.square()).clamp(1e-12, 1.0)
-        gamma = s * lam
-
-        sw = w.sqrt()
-        B = sw[:, None] * Sigma * sw[None, :]
-        B = 0.5 * (B + B.T)
-        B.diagonal().add_(1.0)
-        L_B = torch.linalg.cholesky(B)
-
-        b = w * delta + gamma
-        Sb = Sigma @ b
-        a_new = b - sw * torch.cholesky_solve((sw * Sb)[:, None], L_B).flatten()
-        delta_new = Sigma @ a_new
-        delta_prev = delta
-        step = 1.0
-        for _ in range(10):
-            a_try = (1.0 - step) * a + step * a_new
-            delta_try = (1.0 - step) * delta + step * delta_new
-            val = torch.special.log_ndtr(s * (m_g + delta_try)).sum() - 0.5 * (delta_try * a_try).sum()
-            if val >= cur - 1e-12:
-                a, delta, cur = a_try, delta_try, val
-                break
-            step *= 0.5
-        if (delta - delta_prev).abs().max().item() < 1e-10:
-            break
-
-    z = s * (m_g + delta)
-    log_phi = -0.5 * z.square() - _LOG_SQRT_2PI
-    log_Phi = torch.special.log_ndtr(z)
-    lam = torch.exp((log_phi - log_Phi).clamp_max(700.0))
-    z_neg = z.clamp_max(-20.0)
-    w = torch.where(z > -20.0, lam * (z + lam), 1.0 - 1.0 / z_neg.square()).clamp(1e-12, 1.0)
-    return s * lam, w
-
-
 class BayesianOptimizer:
-    """An independent reward-GP + probit validity-GP optimizer using Constrained Thompson Sampling (SCBO) over B.
+    """BoTorch-backed independent reward-GP + probit validity-GP optimizer using Soft-weighted Thompson Sampling.
 
     Retained observations are stored by prompt identity so overlapping prompts carry information forward across
-    hot-swaps via the union-space Chordal RBF kernel. Reward f is fit on valid non-outlier observations with
-    standardized targets and noise variance σ_n²; validity g is fit on all observations (treating non-finite rewards
-    and lower outliers with z_MAD < -3.5 as invalid) with a Laplace-approximated probit likelihood and smoothed
-    empirical prior mean m_g. Each batch draws independent posterior paths via Matheron's rule with Random Fourier
-    Features and selects the best feasible candidate per path.
+    hot-swaps in a union weight space. Reward f is a SingleTaskGP fit on valid non-outlier observations with
+    Standardize(m=1) and BoTorch's LogNormal(-4, 1) noise prior; validity g is a SingleTaskVariationalGP with
+    BernoulliLikelihood (probit) fit on all observations (treating non-finite rewards and lower outliers from
+    filter_outlier as invalid). Both share isotropic RBF kernels with BoTorch's dimension-scaled LogNormal lengthscale
+    prior mapped to the ball B_N. Each batch draws posterior paths via draw_matheron_paths and maximizes
+    log softplus((f^(b) - y_best) / y_std) + log Φ(g^(b)).
     """
 
-    def __init__(self, N: int, noise_variance: float, num_candidates: int):
+    def __init__(self, N: int, num_candidates: int):
         if N < 2:
             raise ValueError("N must be at least 2")
         if num_candidates < 1:
             raise ValueError("num_candidates must be at least 1")
         self.N = N
-        self.length_scale = math.sqrt(N - 1.0 / N)
-        self.noise_variance = noise_variance
+        self.radius = math.sqrt(N - 1.0 / N)
         self.num_candidates = num_candidates
         self.active_prompts: list[str] = []
         self.obs_weights: list[dict[str, float]] = []
         self.obs_rewards: list[float] = []
         self.fit()
 
-    def kernel(self, W1: torch.Tensor, W2: torch.Tensor, extra_sq: torch.Tensor | None = None) -> torch.Tensor:
-        dist_sq = (W1[:, None] - W2).square().sum(-1)
-        if extra_sq is not None:
-            dist_sq = dist_sq + extra_sq[:, None]
-        return torch.exp(-dist_sq / (2.0 * self.length_scale ** 2))
+    def __str__(self) -> str:
+        stats = f"hist={len(self.obs_rewards)}"
+        if self.reward_gp is not None:
+            stats += f" ell={self.reward_gp.covar_module.lengthscale.item():.3f} noise={self.reward_gp.likelihood.noise.item():.4f}"
+        return stats
+
+    def make_covar_module(self) -> RBFKernel:
+        """Isotropic RBF with BoTorch's dim-scaled LogNormal prior mapped from [0, 1]^(N-1) to B_N (diameter 2R)."""
+        diameter = 2.0 * self.radius
+        prior = LogNormalPrior(loc=math.sqrt(2.0) + math.log(diameter), scale=math.sqrt(3.0))
+        min_lengthscale = 2.5e-2 * (diameter / math.sqrt(self.N - 1))
+        return RBFKernel(
+            ard_num_dims=None,
+            lengthscale_prior=prior,
+            lengthscale_constraint=GreaterThan(min_lengthscale, transform=None, initial_value=prior.mode),
+        )
 
     def set_prompts(self, prompts: list[str]):
-        """Hot-swaps the active prompt set (1 ≤ d ≤ N), pruning zero-overlap observations and refitting both GPs."""
-        if not (1 <= len(prompts) <= self.N) or len(set(prompts)) != len(prompts):
-            raise ValueError(f"Expected 1 to {self.N} distinct prompts")
+        """Hot-swaps the active prompt set (N distinct prompts), pruning zero-overlap observations and refitting both GPs."""
+        if len(prompts) != self.N or len(set(prompts)) != self.N:
+            raise ValueError(f"Expected {self.N} distinct prompts")
         if prompts == self.active_prompts:
             return
         self.active_prompts = list(prompts)
@@ -185,34 +146,23 @@ class BayesianOptimizer:
 
     def observe(self, batch_w: torch.Tensor, rewards: list[float]):
         """Records a batch of measured rewards for the active prompts and refits both GPs."""
-        if not self.active_prompts:
-            raise ValueError("Active prompts must be set before observing")
-        if len(batch_w) != len(rewards) or batch_w.shape[-1] != len(self.active_prompts):
-            raise ValueError("Expected one weight vector of length len(active_prompts) per reward")
         for w, reward in zip(batch_w, rewards, strict=True):
             self.obs_weights.append({prompt: float(val) for prompt, val in zip(self.active_prompts, w.tolist(), strict=True) if val != 0.0})
             self.obs_rewards.append(float(reward))
         self.fit()
 
     def fit(self):
-        """Rebuilds the union-space kernel and caches Cholesky factors for the reward-GP and validity-GP."""
-        d = len(self.active_prompts)
+        """Rebuilds union-space design matrix and fits BoTorch's reward-GP (MAP MLL) and validity-GP (ELBO)."""
         n = len(self.obs_rewards)
         if n == 0:
-            self.W_union = torch.empty(0, d, dtype=torch.float64)
-            self.W_active = torch.empty(0, d, dtype=torch.float64)
-            self.evicted_sq = torch.empty(0, dtype=torch.float64)
-            self.K_all = torch.empty(0, 0, dtype=torch.float64)
+            self.W_union = torch.empty(0, self.N, dtype=torch.float64)
             self.valid_idx = torch.empty(0, dtype=torch.long)
-            self.Y_valid = torch.empty(0, dtype=torch.float64)
-            self.L_V = None
-            self.m_g = 0.0
-            self.gamma_g = torch.empty(0, dtype=torch.float64)
-            self.w_g = torch.empty(0, dtype=torch.float64)
-            self.L_B = None
+            self.valid_rewards = torch.empty(0, dtype=torch.float64)
+            self.reward_gp = None
+            self.validity_gp = None
             return
 
-        # Active prompts occupy the first d columns so evicted weights slice cleanly.
+        # Active prompts occupy the first N columns so active candidates embed by zero-padding.
         prompt_to_col = {prompt: idx for idx, prompt in enumerate(self.active_prompts)}
         for w_dict in self.obs_weights:
             for prompt in w_dict:
@@ -221,104 +171,86 @@ class BayesianOptimizer:
         for i, w_dict in enumerate(self.obs_weights):
             for prompt, val in w_dict.items():
                 W_union[i, prompt_to_col[prompt]] = val
-
         self.W_union = W_union
-        self.W_active = W_union[:, :d]
-        self.evicted_sq = W_union[:, d:].square().sum(-1)
-        K_all = self.kernel(W_union, W_union)
-        self.K_all = 0.5 * (K_all + K_all.T)
 
         is_valid = torch.tensor([math.isfinite(r) for r in self.obs_rewards], dtype=torch.bool)
         is_valid[filter_outlier(self.obs_rewards)] = False
         self.valid_idx = torch.where(is_valid)[0]
-        n_v = len(self.valid_idx)
 
-        # Reward-GP on valid observations only.
-        if n_v > 0:
-            self.Y_valid = normalize_rewards([self.obs_rewards[i] for i in self.valid_idx.tolist()])
-            S_V = self.K_all[self.valid_idx][:, self.valid_idx] + self.noise_variance * torch.eye(n_v, dtype=torch.float64)
-            self.L_V = torch.linalg.cholesky(0.5 * (S_V + S_V.T))
+        # Reward-GP on valid non-outlier observations only.
+        if len(self.valid_idx) > 0:
+            self.valid_rewards = torch.tensor([self.obs_rewards[i] for i in self.valid_idx.tolist()], dtype=torch.float64)
+            reward_gp = SingleTaskGP(
+                W_union[self.valid_idx],
+                self.valid_rewards[:, None],
+                likelihood=get_gaussian_likelihood_with_lognormal_prior(),
+                covar_module=self.make_covar_module(),
+                outcome_transform=Standardize(m=1),
+            )
+            fit_gpytorch_mll(ExactMarginalLogLikelihood(reward_gp.likelihood, reward_gp))
+            self.reward_gp = reward_gp
         else:
-            self.Y_valid = torch.empty(0, dtype=torch.float64)
-            self.L_V = None
+            self.valid_rewards = torch.empty(0, dtype=torch.float64)
+            self.reward_gp = None
 
-        # Validity-GP on all observations with smoothed empirical probit prior mean.
-        p_hat = (n_v + 0.5) / (n + 1.0)
-        self.m_g = 2.0 * torch.erfinv(torch.tensor(2.0 * p_hat - 1.0, dtype=torch.float64)).item()
-        s = torch.where(is_valid, 1.0, -1.0).to(torch.float64)
-        self.gamma_g, self.w_g = fit_laplace_probit(self.K_all, self.m_g, s)
-
-        Sigma = self.K_all.clone()
-        Sigma.diagonal().add_(1e-8)
-        sw = self.w_g.sqrt()
-        B = sw[:, None] * Sigma * sw[None, :]
-        B = 0.5 * (B + B.T)
-        B.diagonal().add_(1.0)
-        self.L_B = torch.linalg.cholesky(B)
+        # Validity-GP (probit Bernoulli likelihood) on all observations.
+        validity_gp = SingleTaskVariationalGP(
+            W_union,
+            is_valid.to(torch.float64)[:, None],
+            likelihood=BernoulliLikelihood(),
+            covar_module=self.make_covar_module(),
+            inducing_points=min(n, 128),
+            learn_inducing_points=False,
+        )
+        fit_gpytorch_mll(VariationalELBO(validity_gp.likelihood, validity_gp.model, num_data=n))
+        validity_gp.eval()
+        self.validity_gp = validity_gp
 
     def propose(self, size: int) -> torch.Tensor:
-        """Selects a batch by Constrained Thompson Sampling (SCBO) via Matheron's rule with Random Fourier Features."""
-        d = len(self.active_prompts)
+        """Selects a batch by Soft-weighted Thompson Sampling using BoTorch's draw_matheron_paths."""
         n = len(self.obs_rewards)
         n_v = len(self.valid_idx)
         if n == 0:
-            return sample_weights(size, d, torch.float64)
+            return sample_weights(size, self.N, torch.float64)
 
-        # Local perturbations around top/observed points (suited for short length scales) + global draws in B_d.
+        # Local perturbations around top/observed points (scaled by learned lengthscale) + global draws in B_N.
         n_local = self.num_candidates // 2
         n_global = self.num_candidates - n_local
         n_top = n_local // 2
         n_obs = n_local - n_top
         if n_v > 0:
-            top_pool = self.valid_idx[self.Y_valid.topk(min(n_v, 20)).indices]
+            top_pool = self.valid_idx[self.valid_rewards.topk(min(n_v, 20)).indices]
             obs_pool = self.valid_idx
+            local_scale = min(self.reward_gp.covar_module.lengthscale.item(), self.radius)
         else:
             top_pool = torch.arange(n)
             obs_pool = torch.arange(n)
+            local_scale = min(self.validity_gp.model.covar_module.lengthscale.item(), self.radius)
         idx = torch.cat([
             top_pool[torch.randint(len(top_pool), (n_top,))],
             obs_pool[torch.randint(len(obs_pool), (n_obs,))],
         ])
-        base = project_weights(self.W_active[idx])
-        std = self.length_scale * (0.05 + 0.45 * torch.rand(n_local, 1, dtype=torch.float64))
-        W_local = project_weights(base + std * torch.randn(n_local, d, dtype=torch.float64))
-        W_cand = torch.cat([W_local, sample_weights(n_global, d, torch.float64)], dim=0)
+        base = project_weights(self.W_union[idx, :self.N])
+        std = local_scale * (0.05 + 0.45 * torch.rand(n_local, 1, dtype=torch.float64))
+        W_local = project_weights(base + std * torch.randn(n_local, self.N, dtype=torch.float64))
+        W_cand = torch.cat([W_local, sample_weights(n_global, self.N, torch.float64)], dim=0)
 
-        k_A = self.kernel(self.W_active, W_cand, self.evicted_sq)
-        P_all = self.W_union.shape[1]
-        scale_rff = math.sqrt(2.0 / _NUM_RFF)
+        X_cand = torch.zeros(len(W_cand), self.W_union.shape[1], dtype=torch.float64)
+        X_cand[:, :self.N] = W_cand
 
-        # Validity-GP posterior path draws.
-        omega_g = torch.randn(P_all, _NUM_RFF, dtype=torch.float64) / self.length_scale
-        phase_g = 2.0 * math.pi * torch.rand(_NUM_RFF, dtype=torch.float64)
-        phi_obs_g = scale_rff * torch.cos(self.W_union @ omega_g + phase_g)
-        phi_cand_g = scale_rff * torch.cos(W_cand @ omega_g[:d] + phase_g)
-        theta_g = torch.randn(_NUM_RFF, size, dtype=torch.float64)
-        z_g = torch.randn(n, size, dtype=torch.float64)
-        sw = self.w_g.sqrt()
-        v_g = sw[:, None] * torch.cholesky_solve(sw[:, None] * (phi_obs_g @ theta_g) + z_g, self.L_B)
-        mu_g = self.m_g + k_A.T @ self.gamma_g
-        g_samp = mu_g[:, None] + phi_cand_g @ theta_g - k_A.T @ v_g
+        with torch.no_grad():
+            g_samp = draw_matheron_paths(self.validity_gp, sample_shape=torch.Size([size]))(X_cand)
+            if self.reward_gp is None:
+                return W_cand[g_samp.argmax(dim=-1)].clone()
+            f_samp = draw_matheron_paths(self.reward_gp, sample_shape=torch.Size([size]))(X_cand)
 
-        if n_v == 0:
-            return W_cand[g_samp.argmax(dim=0)].clone()
-
-        # Reward-GP posterior path draws.
-        omega_f = torch.randn(P_all, _NUM_RFF, dtype=torch.float64) / self.length_scale
-        phase_f = 2.0 * math.pi * torch.rand(_NUM_RFF, dtype=torch.float64)
-        phi_obs_f = scale_rff * torch.cos(self.W_union[self.valid_idx] @ omega_f + phase_f)
-        phi_cand_f = scale_rff * torch.cos(W_cand @ omega_f[:d] + phase_f)
-        theta_f = torch.randn(_NUM_RFF, size, dtype=torch.float64)
-        eps_f = math.sqrt(self.noise_variance) * torch.randn(n_v, size, dtype=torch.float64)
-        v_f = torch.cholesky_solve(self.Y_valid[:, None] - phi_obs_f @ theta_f - eps_f, self.L_V)
-        f_samp = phi_cand_f @ theta_f + k_A[self.valid_idx].T @ v_f
-
-        # SCBO constrained selection: maximize f^(b) over feasible {g^(b) > 0}, else maximize g^(b).
-        feasible = g_samp > 0.0
-        has_feasible = feasible.any(dim=0)
-        f_masked = torch.where(feasible, f_samp, -math.inf)
-        best_idx = torch.where(has_feasible, f_masked.argmax(dim=0), g_samp.argmax(dim=0))
-        return W_cand[best_idx].clone()
+            # Soft-weighted TS: maximize log softplus((f^(b) - y_best) / y_std) + log Φ(g^(b)).
+            y_best = self.valid_rewards.max()
+            y_std = self.reward_gp.outcome_transform.stdvs.item()
+            delta = (f_samp - y_best) / y_std
+            log_gain = torch.where(delta > -30.0, F.softplus(delta.clamp_min(-30.0)).log(), delta)
+            score = log_gain + torch.special.log_ndtr(g_samp)
+            return W_cand[score.argmax(dim=-1)].clone()
 
 
 class Trainer(BaseTrainer):
@@ -418,7 +350,7 @@ class Trainer(BaseTrainer):
             print(
                 f"[step {l + 1:3d}/{L} | eval {objective_evaluations:5d}/{L * M}] "
                 f"batch_best={max((reward for _, reward in step_dataset), default=-math.inf):8.4f} best={self.log_best_so_far_rewards:8.4f} "
-                f"finite={len(step_dataset):3d}/{M} hist={len(bo.obs_rewards)}",
+                f"finite={len(step_dataset):3d}/{M} {bo}",
                 flush=True,
             )
 

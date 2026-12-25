@@ -18,8 +18,7 @@ def get_config():
     config.M = config.get_ref("B") * config.get_ref("K")  # number of new samples per step
 
     config.bo = ml_collections.ConfigDict()
-    config.bo.noise_variance = 0.1   # observation noise variance
-    config.bo.num_candidates = 2000  # candidates per Constrained Thompson Sampling batch
+    config.bo.num_candidates = 2000  # candidates per Soft-weighted Thompson Sampling batch
 
     config.model = ml_collections.ConfigDict()
     config.model.name = "qwen-next-instruct"
