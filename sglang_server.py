@@ -3,12 +3,17 @@
     python sglang_server.py --model qwen-next-instruct --port 30000 --tp 2
 
 Besides SGLang's endpoints, /v1/chat/group_completions generates one response per group of prompts, sampled from
-the product of their distributions.
+the product of their distributions, and /stop stops the server once its requests finish.
 """
 
 import argparse
+import copy
 import os
+import signal
 
+from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
+from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
+from sglang.srt.model_executor.cuda_graph_config import with_phase
 from sglang.srt.utils import kill_process_tree
 
 from sglang_extend import group_completions, run_group_scheduler_process
@@ -58,6 +63,23 @@ def model_path(model_name: str, quant: str = "auto") -> str:
     return QUANT_MODELS[model_name][quant]
 
 
+@register_resolution_hook("handle_gpu_memory_settings")
+def bound_max_bs_decode(server_args, previous):
+    """Raises SGLang's default --cuda-graph-max-bs-decode to at least 160."""
+    config = resolving_view(server_args).cuda_graph_config
+    if config.decode.max_bs is None:
+        default = copy.deepcopy(server_args)
+        previous(default)
+        max_bs = max(resolving_view(default).cuda_graph_config.decode.max_bs, 160)
+        declare_resolution(server_args, "bound_max_bs_decode", cuda_graph_config=with_phase(config, "decode", max_bs=max_bs))
+    previous(server_args)
+
+
+async def stop():
+    """Makes /ready answer 503, then stops the server once its requests finish."""
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--model", "--model-path", default="qwen-next-instruct", help="Checkpoint or alias: " + ", ".join(QUANT_MODELS))
@@ -86,6 +108,7 @@ def main():
     ])
 
     app.post("/v1/chat/group_completions")(group_completions)
+    app.post("/stop")(stop)
     try:
         launch_server(server_args, run_scheduler_process_func=run_group_scheduler_process)
     finally:

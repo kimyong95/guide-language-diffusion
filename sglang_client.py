@@ -81,6 +81,8 @@ class SGLangClient:
     def get_workload(self, url: str) -> int | None:
         """Returns the running plus queued request count, or None if the worker is not ready or serves another model."""
         try:
+            # A worker finishing its last requests before it stops answers 503 here.
+            self.session.get(f"{url}/ready", timeout=5, allow_redirects=False).raise_for_status()
             if self.get(f"{url}/model_info")["served_model_name"] != self.model_name:
                 return None
             ranks = self.get(f"{url}/v1/loads?include=core")["loads"]

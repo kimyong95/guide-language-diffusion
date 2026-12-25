@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SGLang servers</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f9f9f9, #0b0b0b);
+  --surface: light-dark(#ffffff, #191919);
+  --text: light-dark(#191919, #efefef);
+  --muted: light-dark(#666666, #9c9c9c);
+  --line: light-dark(#e7e7e7, #303030);
+  --meter: light-dark(#257de0, #338ced);
+  --track: light-dark(#cce3fd, #0e3d7e);
+  --good: #0aac23;
+  --warning: #e08a00;
+  --critical: #dc3c3d;
+}
+
+body {
+  margin: 0;
+  padding: 32px 24px;
+  background: var(--page);
+  color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1400px; margin: 0 auto; }
+h1 { margin: 0; font-size: 20px; font-weight: 600; }
+#summary { margin: 4px 0 20px; color: var(--muted); }
+#summary.error { color: var(--critical); }
+
+.scroll { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 12px; text-align: left; white-space: nowrap; }
+th { color: var(--muted); font-size: 12px; font-weight: 500; }
+td { border-top: 1px solid var(--line); }
+.number { text-align: right; }
+.detail { color: var(--muted); font-size: 12px; }
+
+.status::before { margin-right: 6px; }
+.up::before { content: "●"; color: var(--good); }
+.not-ready::before { content: "◐"; color: var(--warning); }
+.unreachable::before { content: "✕"; color: var(--critical); }
+.offline::before { content: "○"; color: var(--muted); }
+
+.track { width: 90px; height: 6px; margin-top: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
+.fill { height: 100%; background: var(--meter); }
+
+button {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: none;
+  color: var(--critical);
+  font: inherit;
+  cursor: pointer;
+}
+button:hover { border-color: var(--critical); }
+button:disabled { opacity: 0.5; cursor: default; }
+</style>
+</head>
+<body>
+<main>
+<h1>SGLang servers</h1>
+<p id="summary" role="status">Loading…</p>
+<div class="scroll">
+<table>
+<thead><tr>
+<th>Server</th><th>Status</th><th>Model</th><th>GPU</th>
+<th class="number">Running</th><th class="number">Queued</th><th>KV cache</th><th class="number">Tokens/s</th>
+<th aria-label="Stop"></th>
+</tr></thead>
+<tbody id="servers"></tbody>
+</table>
+</div>
+</main>
+<script>
+const POLL_MS = 5000;
+
+function element(tag, className, ...children) {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.append(...children);
+  return node;
+}
+
+function cell(text, detail, className = "") {
+  const td = element("td", className, element("div", "", text ?? "–"));
+  if (detail) td.append(element("div", "detail", detail));
+  return td;
+}
+
+function statusCell(server) {
+  const td = cell(server.status, server.error);
+  td.firstChild.className = `status ${server.status}`;
+  return td;
+}
+
+function kvCacheCell(usage) {
+  if (usage === undefined) return cell();
+  const td = cell(`${(100 * usage).toFixed(0)}%`);
+  const fill = element("div", "fill");
+  fill.style.width = `${Math.min(100, 100 * usage)}%`;
+  td.append(element("div", "track", fill));
+  return td;
+}
+
+function stopCell(server) {
+  if (server.status !== "up") return element("td", "");
+  const button = element("button", "", "Stop");
+  button.type = "button";
+  button.setAttribute("aria-label", `Stop ${server.name}`);
+  button.addEventListener("click", () => stop(server, button));
+  return element("td", "number", button);
+}
+
+function row(server) {
+  return element("tr", "",
+    cell(server.name, server.ip),
+    statusCell(server),
+    cell(server.model, server.model_path),
+    cell(server.gpu),
+    cell(server.num_running_reqs, undefined, "number"),
+    cell(server.num_waiting_reqs, undefined, "number"),
+    kvCacheCell(server.token_usage),
+    cell(server.gen_throughput?.toFixed(0), undefined, "number"),
+    stopCell(server),
+  );
+}
+
+async function stop(server, button) {
+  if (!confirm(`Stop ${server.name}? It finishes its running and queued requests first.`)) return;
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/stop", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ip: server.ip}),
+    });
+    if (!response.ok) throw new Error((await response.json()).detail);
+    await refresh();
+  } catch (error) {
+    button.disabled = false;
+    alert(`Could not stop ${server.name}: ${error.message}`);
+  }
+}
+
+async function refresh() {
+  const summary = document.getElementById("summary");
+  try {
+    const response = await fetch("/api/servers");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const servers = await response.json();
+    document.getElementById("servers").replaceChildren(...servers.map(row));
+    const up = servers.filter(server => server.status === "up").length;
+    summary.className = "";
+    summary.textContent = `${up} of ${servers.length} up · updated ${new Date().toLocaleTimeString()}`;
+  } catch (error) {
+    summary.className = "error";
+    summary.textContent = `Update failed (${error.message}); any servers below are from the last update`;
+  }
+}
+
+async function poll() {
+  await refresh();
+  setTimeout(poll, POLL_MS);
+}
+
+poll();
+</script>
+</body>
+</html>
