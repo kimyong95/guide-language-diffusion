@@ -1,11 +1,7 @@
-import ctypes
 import math
 import os
 import random
-import shlex
-import subprocess
 import sys
-import tempfile
 import numpy as np
 import torch
 import wandb
@@ -18,7 +14,6 @@ class BaseTrainer:
 
     def __init__(self, config):
         self.config = config
-        self.setup_mps()
         self.setup_wandb()
         self.setup_task()
         self.setup_pipeline()
@@ -35,27 +30,6 @@ class BaseTrainer:
         random.seed(self.config.seed)
         np.random.seed(self.config.seed)
         torch.manual_seed(self.config.seed)
-
-    def setup_mps(self):
-        """Starts a private MPS daemon on the visible GPUs and makes this process and its children its clients, so
-        they share each GPU, as exclusive-process compute mode requires.
-
-        The daemon is started with the caller's CUDA_VISIBLE_DEVICES and serves only those GPUs, which its clients
-        number from 0, so CUDA_VISIBLE_DEVICES is then renumbered 0, ..., n - 1 for its n GPUs, or left unset. CUDA
-        must not be initialized yet, as it reads CUDA_VISIBLE_DEVICES once per process. The daemon quits within seconds of
-        this process's exit, however it exits.
-        """
-
-        assert ctypes.CDLL("libcuda.so.1").cuDeviceGetCount(ctypes.byref(ctypes.c_int())) == 3, "CUDA is already initialized; import SGLang only after setup_mps"  # 3 is CUDA_ERROR_NOT_INITIALIZED, returned until cuInit.
-        pipe_directory = tempfile.mkdtemp(prefix="mps-pipe-", dir="/tmp")  # A socket path must fit in 108 characters.
-        log_directory = tempfile.mkdtemp(prefix="mps-log-", dir="/tmp")
-        os.environ.update(CUDA_MPS_PIPE_DIRECTORY=pipe_directory, CUDA_MPS_LOG_DIRECTORY=log_directory)
-        subprocess.run(["nvidia-cuda-mps-control", "-d"], check=True)
-        # A watchdog, as atexit misses SIGTERM, SIGKILL and SGLang's SIGQUIT of its parent. setsid -f orphans it, so
-        # SGLang's kill_process_tree of this process's children misses it.
-        stop_mps = f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 3; done; echo 'quit -t 10' | nvidia-cuda-mps-control; rm -rf {shlex.quote(pipe_directory)} {shlex.quote(log_directory)}"
-        subprocess.run(["setsid", "-f", "bash", "-c", stop_mps], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(torch.cuda.device_count()))
 
     def setup_wandb(self):
         wandb.init(project="guide-language-diffusion", name=self.config.run_name, config=self.config.to_dict())

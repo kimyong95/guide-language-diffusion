@@ -1,6 +1,6 @@
 """Serve one model for multiple runs. Extra flags are passed to SGLang.
 
-    python sglang_server.py --model qwen4-35b-a3b --port 30000
+    python sglang_server.py --model qwen-next-instruct --port 30000 --tp 2
 
 Besides SGLang's endpoints, /v1/chat/group_completions generates one response per group of prompts, sampled from
 the product of their distributions, and /stop stops the server once its requests finish.
@@ -10,6 +10,7 @@ import argparse
 import os
 import signal
 
+import torch
 from sglang.srt.utils import get_device_sm, kill_process_tree
 
 from sglang_extend import group_completions, run_group_scheduler_process
@@ -74,6 +75,7 @@ def main():
     parser.add_argument("--quant", choices=("auto", "int4", "fp8", "nvfp4"), default="auto")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=30000)
+    parser.add_argument("--tp", "--tp-size", type=int, default=torch.cuda.device_count(), help="Tensor parallel size (default: all visible GPUs)")
     parser.add_argument("--random-seed", type=int, default=0)
     args, extra = parser.parse_known_args()
 
@@ -83,8 +85,10 @@ def main():
         "--model-path", model_path(args.model, args.quant),
         "--served-model-name", args.model,
         "--host", args.host, "--port", str(args.port),
+        "--tp-size", str(args.tp),
         "--random-seed", str(args.random_seed),
         "--disable-radix-cache",
+        *(["--disable-custom-all-reduce"] if os.environ.get("NCCL_P2P_DISABLE") == "1" else []),
         "--enable-custom-logit-processor",
         "--trust-remote-code",  # Qwen4's tokenizer is code in its repo.
         "--json-model-override-args", '{"language_model_only": true}',  # SGLang rejects --language-model-only for Qwen4.

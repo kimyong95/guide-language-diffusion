@@ -13,6 +13,7 @@ group_completions serves a group over HTTP.
 """
 
 import collections
+import os
 import uuid
 
 import torch
@@ -31,6 +32,9 @@ from sglang.srt.managers.scheduler_components.prefill_admission import CLIP_MAX_
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+
+# Read by the scheduler processes, spawned after this import, so that every TP rank takes the same token.
+os.environ["SGLANG_SYNC_TOKEN_IDS_ACROSS_TP"] = "1"
 
 CUDA_HOST_ALLOC_WRITE_COMBINED = 4  # cudaHostAllocWriteCombined in cuda_runtime_api.h
 

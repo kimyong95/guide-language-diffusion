@@ -7,6 +7,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import os
 import random
 import subprocess
 
@@ -63,12 +64,14 @@ class SGLangClient:
         self.sampling_params = sampling_params or SAMPLING_PARAMS[name]["thinking" if enable_thinking else "instruct"]
         self.session = requests.Session()
         self.session.trust_env = False
+        self.session.proxies = {"http": os.environ.get("TAILSCALE_HTTP_PROXY")}
         self.session.mount("http://", requests.adapters.HTTPAdapter(pool_maxsize=1024))
 
     @staticmethod
     def tailscale_urls() -> list[str]:
         """Lists online SGLang peers visible to this trainer."""
-        status = json.loads(subprocess.check_output(["tailscale", "status", "--json"], timeout=10))
+        socket = os.environ.get("TAILSCALE_SOCKET", "/var/run/tailscale/tailscaled.sock")
+        status = json.loads(subprocess.check_output(["tailscale", f"--socket={socket}", "status", "--json"], timeout=10))
         return [
             f"http://{ip}:8080"
             for peer in (status.get("Peer") or {}).values()

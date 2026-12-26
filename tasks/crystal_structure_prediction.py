@@ -47,7 +47,7 @@ class CrystalStructurePrediction:
     Each of concurrency long-lived processes of ORACLE_PYTHON, the pixi environment matllmsearch's, holds its own
     MaterialsOracle, its own CHGNet on one GPU and its own phase diagram in memory, and scores one structure at a time.
     Oracle i takes visible GPU i modulo their number, its CUDA_VISIBLE_DEVICES counting from 0 as the clients of an
-    MPS daemon on the visible GPUs count them, as trainer/base.py's start_mps provides. An oracle that exits or gives
+    MPS daemon on the visible GPUs count them, as tasks_server.py's setup_mps provides. An oracle that exits or gives
     no reply within TIMEOUT seconds is restarted on the same GPU, its structure scoring -inf; all are killed at exit.
 
     Attributes:
@@ -254,6 +254,7 @@ class CrystalStructurePrediction:
             return -math.inf
         oracle = self.oracles.get()
         try:
+            os.sched_setaffinity(oracle.pid, os.sched_getaffinity(0))  # The oracle runs on the calling thread's cores.
             oracle.stdin.write(structure.to_json().encode() + b"\n")
             reply = self.read_reply(oracle)
         except (OSError, TimeoutError, EOFError) as exception:

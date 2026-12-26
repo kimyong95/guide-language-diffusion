@@ -5,7 +5,7 @@ import re
 __path__ = [os.path.join(os.path.dirname(__file__), "tasks")]
 
 from tasks.common import load_module, subprocess_run
-from tasks.aerodynamic import Aerodynamic, OpenFOAM, FluidX3D
+from tasks.aerodynamic import Aerodynamic, FluidX3D
 from tasks.scs import (
     ScsTask,
     CirclePacking,
@@ -32,7 +32,6 @@ from tasks.symbolic_regression import (
 
 
 TASKS_CLS = {
-    "openfoam": OpenFOAM,
     "fluidx3d": FluidX3D,
     "circle-packing": CirclePacking,
     "kissing-number": KissingNumber,

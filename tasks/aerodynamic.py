@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import uuid
 
 import numpy as np
 import shapely
@@ -36,7 +35,7 @@ class Aerodynamic:
         The scene is exported to STL, centered along y and placed on the ground before simulation.
         The metric is the drag coefficient C_d; lower is better.
     """)
-    SIMULATION = None  # Named in INSTRUCTION, e.g. "OpenFOAM".
+    SIMULATION = None  # Named in INSTRUCTION, e.g. "a lattice Boltzmann CFD simulation".
     PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
 
@@ -154,80 +153,6 @@ class Aerodynamic:
         raise NotImplementedError
 
 
-class OpenFOAM(Aerodynamic):
-    """Drag coefficient of a car, simulated with OpenFOAM v14 (Foundation) following its official drivaerFastback case.
-
-    evaluate_one_async runs IMAGE, microfluidica's docker image of the Foundation's own packages, on a copy of the
-    image's tutorials/incompressibleFluid/drivaerFastback. OPENFOAM_COMMAND changes only the entries tagged by their
-    source: [DrivAerNet++] following Elrefaie et al. (NeurIPS 2024), [ours] otherwise. Everything else is the official
-    case run by its own Allrun, MESH_SIZE being one of its mesh sizes: the domain, snappyHexMesh refinement, k-ω SST
-    model, numerics, moving ground, 16 m/s inlet and 1000 iterations.
-
-    The car keeps its scale and x position, so the prompt's frame is the official one: front axle at x = 0.
-    """
-
-    SIMULATION = "OpenFOAM"
-    IMAGE = "microfluidica/openfoam:14"
-    AVERAGE_LAST = 100
-    N_CPUS = 6
-    MESH_SIZE = "S"  # S, M, L, XL
-    OPENFOAM_COMMAND = inspect.cleandoc("""
-        set -e
-        {
-            cp -r $FOAM_TUTORIALS/incompressibleFluid/drivaerFastback case && cd case
-            rm constant/geometry/*.obj.gz && mv ../car.obj constant/geometry/body.obj
-            foamDictionary system/snappyHexMeshDict.orig -entry geometry/frontWheels -remove
-            foamDictionary system/snappyHexMeshDict.orig -entry geometry/rearWheels -remove
-            foamDictionary system/snappyHexMeshDict.orig -entry "castellatedMeshControls/refinementSurfaces/.*Wheels" -remove
-            foamDictionary system/forceCoeffsIncompressible -entry Aref -set $AREF
-            ./Allrun -cores $N_CPUS -mesh $MESH_SIZE
-        } >&2
-        cat postProcessing/forceCoeffsIncompressible/0/forceCoeffs.dat
-    """)
-
-    def __init__(self, concurrency: int):
-        """
-        Args:
-            concurrency: int, cars simulated at once, each in its own container of N_CPUS
-        """
-        super().__init__(concurrency)
-
-    async def evaluate_one_async(self, response: str, semaphore: asyncio.Semaphore) -> float:
-        """Builds the response's car in Blender, simulates it in a docker container and reads its drag coefficient.
-
-        Every file lives in one temporary directory, removed with the container on any exception or cancellation.
-
-        Args:
-            response: str, its last python code block a bpy script building the car in metres
-            semaphore: asyncio.Semaphore, held from building the car to the end of its simulation
-
-        Returns:
-            Negated C_d averaged over the last AVERAGE_LAST iterations, using the car's frontal reference area;
-            -inf without code, for a nonfinite metric or when any step raises, with exceptions printed to stderr.
-        """
-        script = self.extract_in_context(response)
-        if not script:
-            return -math.inf
-        name = f"openfoam-{uuid.uuid4().hex}"
-        async with semaphore:
-            with tempfile.TemporaryDirectory() as home:
-                try:
-                    mesh, Aref = await self.build_car(script, home)
-                    mesh.export(f"{home}/car.obj", include_normals=False, include_texture=False)
-                    lines = (await subprocess_run(
-                        f"docker run --rm --name {name} --cpus {self.N_CPUS} --user {os.getuid()}:{os.getgid()} -v {home}:/home/openfoam -e AREF={Aref} -e N_CPUS={self.N_CPUS} -e MESH_SIZE={self.MESH_SIZE} {self.IMAGE} bash -c".split() + [self.OPENFOAM_COMMAND],
-                        stdout=subprocess.PIPE,
-                    )).decode().splitlines()
-                    header = [line for line in lines if line.startswith("#")][-1].lstrip("#").split()
-                    Cd = float(np.loadtxt(lines, comments="#")[-self.AVERAGE_LAST:, header.index("Cd")].mean())
-                except Exception as exception:
-                    print(f"OpenFOAM.evaluate_one_async failed: {exception!r}", file=sys.stderr)
-                    return -math.inf
-                finally:
-                    subprocess.run(f"docker rm -f {name}".split(), capture_output=True)
-        return -Cd if math.isfinite(Cd) else -math.inf
-
-
 class FluidX3D(Aerodynamic):
     """Drag coefficient of a car, simulated on a GPU with FluidX3D v3.9's lattice Boltzmann method following its Ahmed
     body setup.
@@ -238,7 +163,7 @@ class FluidX3D(Aerodynamic):
     less one car width) from the inlet, one cell above a stationary no-slip floor, equilibrium boundaries of LBM_U on
     the other faces, the whole fluid starting at LBM_U, air of SI_NU and SI_RHO, and the drag from object_force over
     ½ SI_RHO SI_U² Aref. [ours] The flow is along x, the car's length, instead of y; the inlet speed SI_U is
-    OpenFOAM's 16 m/s; each of the car's parts is voxelized on its own, as the setup of the Mercedes F1 car does, so
+    16 m/s; each of the car's parts is voxelized on its own, as the setup of the Mercedes F1 car does, so
     overlapping parts are solid; the run lasts FLOW_PASSES passes of the flow through the box, and the drag is averaged
     every FORCE_INTERVAL steps over the last pass; the reference area is build_car's.
 
