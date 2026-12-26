@@ -1,4 +1,4 @@
-"""Generation with SGLang, tensor parallel over every visible GPU, from text prompts under the model's chat template.
+"""Generation with SGLang from text prompts under the model's chat template.
 
 generate samples one response per prompt under the model's SAMPLING_PARAMS of its mode, thinking or instruct.
 group_generate generates one response per group of prompts, one request per prompt, through sglang_extend: each token is
@@ -11,16 +11,19 @@ task's evaluation has that GPU memory.
 """
 
 import contextlib
-import os
-import uuid
 
 import torch
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.utils.common import get_device_sm
+from sglang.srt.utils import get_device_sm
 
-from sglang_extend import GroupEngine, GroupLogitProcessor
+from sglang_extend import GroupEngine, GroupLogitProcessor, group_requests
 
 QUANT_MODELS = {
+    "qwen4-35b-a3b": {
+        "int4": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+        "fp8": "Qwen/Qwen4-35B-A3B-FP8",
+        "nvfp4": "nvidia/Qwen4-35B-A3B-NVFP4",
+    },
     "qwen-coder-next": {
         "int4": "inference-optimization/Qwen3-Coder-Next.w4a16",
         "fp8": "Qwen/Qwen3-Coder-Next-FP8",
@@ -55,6 +58,10 @@ QUANT_MODELS = {
 
 # Qwen's recommended sampling parameters for general tasks, from each model's card on Hugging Face.
 SAMPLING_PARAMS = {
+    "qwen4-35b-a3b": {
+        "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0},
+        "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    },
     "qwen-coder-next": {
         "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 40},
     },
@@ -103,7 +110,7 @@ def kv_cache(engine):
 
 
 class Pipeline:
-    """Generation with SGLang, tensor parallel over every visible GPU, its KV cache held only while generating."""
+    """Generation with SGLang, its KV cache held only while generating."""
 
     def __init__(self, model_name, max_new_tokens, enable_thinking=False, reasoning_effort=None, seed=0, quant="auto", **kwargs):
         """Loads the model, sampling under its SAMPLING_PARAMS of the mode enable_thinking picks.
@@ -127,13 +134,12 @@ class Pipeline:
         self.sampling_params = SAMPLING_PARAMS[model_name]["thinking" if enable_thinking else "instruct"]
         self.engine = GroupEngine(
             model_path=model_path(model_name, quant=quant),
-            tp_size=torch.cuda.device_count(),
             random_seed=seed,
             enable_custom_logit_processor=True,
             disable_radix_cache=True,
             cuda_graph_max_bs_decode=256,
-            disable_custom_all_reduce=os.environ.get("NCCL_P2P_DISABLE") == "1",
             enable_memory_saver=True,
+            json_model_override_args='{"language_model_only": true}',
             **{"mem_fraction_static": 0.7, **kwargs},
         )
         self.engine.release_memory_occupation([GPU_MEMORY_TYPE_KV_CACHE])
@@ -232,13 +238,13 @@ class Pipeline:
         input_ids, sampling_params, group_starts = [], [], []
         for prompts, weights in zip(all_prompts, all_weights):
             prompt_tokens = self.apply_chat_template(prompts, enable_thinking=self.enable_thinking, reasoning_effort=self.reasoning_effort)
+            group_input_ids, group_sampling_params = group_requests(prompt_tokens, weights, {"temperature": 0, "max_new_tokens": self.max_new_tokens})
             group_starts.append(len(input_ids))
-            input_ids += prompt_tokens
-            custom_params = {"group": uuid.uuid4().hex, "size": len(prompts)}
-            sampling_params += [
-                {"temperature": 0, "max_new_tokens": self.max_new_tokens, "custom_params": {**custom_params, "weight": weight}}
-                for weight in weights
-            ]
+            input_ids += group_input_ids
+            sampling_params += group_sampling_params
         with kv_cache(self.engine):
             outputs = self.engine.generate(input_ids=input_ids, sampling_params=sampling_params, custom_logit_processor=GroupLogitProcessor.to_str())
-        return [self.strip_thinking(outputs[group_start]["text"]) for group_start in group_starts]
+        return [
+            self.strip_thinking(self.tokenizer.decode(outputs[group_start]["output_ids"][1:], skip_special_tokens=True))
+            for group_start in group_starts
+        ]

@@ -7,9 +7,7 @@ name = "guide-language-diffusion"
 version = "0.1.0"
 requires-python = "==3.12.*"
 dependencies = [
-    "sglang==0.5.23",
-    "flash-attn-4>=4.0.0b18",  # sglang requires a pre-release of it
-    "transformers==5.19.*",
+    "sglang>=1.0.1",
     "wandb",
     "ml-collections",
     "pandas",
@@ -46,25 +44,11 @@ platforms = [
     { name = "arm", subdir = "linux-aarch64", glibc = "2.34" },
 ]
 
-[tool.pixi.workspace.conda-pypi-map]
-conda-forge = { mapping = { "cuda-nvcc" = "nvidia-cuda-nvcc" } }
-
 [tool.pixi.dependencies]
 cuda-toolkit = "13.2.*"
 cuda-compat = "13.2.*"
-gcc = "<14"
-gxx = "<14"
 vina = "==1.2.7"  # from conda-forge: PyPI has no linux-aarch64 wheel (its source build needs Boost)
 numpy = "<2.4"  # else conda picks numpy 2.4+, which sglang (via mistral-common) forbids
-
-[tool.pixi.pypi-dependencies]
-torch = { version = "==2.14.*", index = "https://download.pytorch.org/whl/cu132" }
-torchvision = { version = "==0.29.*", index = "https://download.pytorch.org/whl/cu132" }
-torchaudio = { version = "==2.11.0.dev20261126", index = "https://download.pytorch.org/whl/nightly/cu132" }
-
-# sglang pins torchaudio==2.11.0, whose release has no cuda 13.2 build
-[tool.pixi.pypi-options.dependency-overrides]
-torchaudio = { version = "==2.11.0.dev20261126", index = "https://download.pytorch.org/whl/nightly/cu132" }
 
 [tool.pixi.activation.env]
 PYTHONPATH = "$PIXI_WORKSPACE_ROOT:$PIXI_WORKSPACE_ROOT/packages/code_evo_simple_baselines:$PIXI_WORKSPACE_ROOT/packages/LLM-SR"
@@ -72,13 +56,9 @@ SSL_CERT_FILE = "$CONDA_PREFIX/ssl/cacert.pem"
 
 [tool.pixi.target.linux-64.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/cuda-compat:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-CPLUS_INCLUDE_PATH = "$CONDA_PREFIX/targets/x86_64-linux/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
-LIBRARY_PATH = "$CONDA_PREFIX/targets/x86_64-linux/lib:$CONDA_PREFIX/targets/x86_64-linux/lib/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 [tool.pixi.target.linux-aarch64.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/targets/sbsa-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-CPLUS_INCLUDE_PATH = "$CONDA_PREFIX/targets/sbsa-linux/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
-LIBRARY_PATH = "$CONDA_PREFIX/targets/sbsa-linux/lib:$CONDA_PREFIX/targets/sbsa-linux/lib/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 ################# MatLLMSearch #################
 

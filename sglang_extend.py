@@ -1,37 +1,71 @@
-"""SGLang 0.5.23 extended with group generation: requests sharing custom_params["group"] generate the same tokens, each
-picked from the product of the group's requests' distributions, and are scheduled together.
+"""SGLang 1.0.1 extended with group generation: requests sharing custom_params["group"] generate the same tokens, each
+picked from the product of the group's requests' distributions.
 
-GroupLogitProcessor picks each group's token and gives it to all of its requests. run_group_scheduler_process keeps a
-group's requests in the same batches: GroupPrefillAdder prefills them through SGLang's chunked prefill, each up to its
-last input token, then extends all of their last input tokens in one batch, and group_retract_decode retracts them
-together. group_completions serves a group over HTTP.
+SGLang prefills a group's requests in any batches, each without its last token, which GroupLogitProcessor outputs at the
+end of the prefill. SGLang then decodes them together, one token per step, each picked by GroupLogitProcessor and given
+to all of them. run_group_scheduler_process keeps groups whole:
+
+- group-FCFS: GroupPrefillAdder starts to prefill a group, first come first served, once all of its requests fit.
+- group-retraction: group_retract_decode retracts all of a group's requests when memory runs out.
+- group-decoding: group_update_running_batch asserts that only whole groups decode.
+
+group_completions serves a group over HTTP.
 """
 
-import functools
-import os
-import types
+import collections
 import uuid
 
 import torch
 from fastapi import Request
 from pydantic import BaseModel, FiniteFloat, PositiveInt
+from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from sglang.srt.entrypoints.engine import Engine
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+from sglang.srt.layers.attention import qwen_sparse_attn_backend
 from sglang.srt.layers.sampler import Sampler
+from sglang.srt.managers import schedule_batch, scheduler
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
-from sglang.srt.managers.scheduler import Scheduler, run_scheduler_process
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import CLIP_MAX_NEW_TOKENS, AddReqResult, PrefillAdder
+from sglang.srt.runtime_context import get_schedule
 from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
-from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 
-# Read by the scheduler processes, spawned after this import, so that every TP rank takes the same token.
-os.environ["SYNC_TOKEN_IDS_ACROSS_TP"] = "1"
+CUDA_HOST_ALLOC_WRITE_COMBINED = 4  # cudaHostAllocWriteCombined in cuda_runtime_api.h
 
 
 def group(req):
     """The group of an SGLang request from group_generate, None for one from generate."""
     return (req.sampling_params.custom_params or {}).get("group")
+
+
+def group_requests(input_ids, weights, sampling_params):
+    """One group's SGLang requests, one per prompt.
+
+    A request leaves its prompt's last token to custom_params["last_token"], which it outputs first: the group's
+    response is what follows the first output token.
+
+    Args:
+        input_ids: list (G) of list of int, each prompt's tokens
+        weights: list (G) of float, each prompt's weight w_k in the product Π_k p_k^w_k
+        sampling_params: dict, the group's SGLang sampling parameters, max_new_tokens included
+
+    Returns:
+        list (G) of list of int, each request's input_ids
+        list (G) of dict, each request's sampling_params
+    """
+    custom_params = {"group": uuid.uuid4().hex, "size": len(input_ids)}
+    return [ids[:-1] for ids in input_ids], [
+        {**sampling_params, "max_new_tokens": sampling_params["max_new_tokens"] + 1,
+         "custom_params": {**custom_params, "weight": weight, "last_token": ids[-1]}}
+        for ids, weight in zip(input_ids, weights, strict=True)
+    ]
+
+
+def is_prefilling(req):
+    """Whether req is yet to output the token after its prefill, whose input is full_untruncated_fill_ids."""
+    return len(req.origin_input_ids) + len(req.output_ids) == len(req.full_untruncated_fill_ids)
 
 
 def sample_tokens(probs, all_sampling_params):
@@ -47,32 +81,28 @@ def sample_tokens(probs, all_sampling_params):
     top_ks = [sampling_params.top_k for sampling_params in all_sampling_params]
     top_ps = [sampling_params.top_p for sampling_params in all_sampling_params]
     min_ps = [sampling_params.min_p for sampling_params in all_sampling_params]
-    need_top_k_sampling = any(top_k != TOP_K_ALL for top_k in top_ks)
-    need_top_p_sampling = any(top_p != 1.0 for top_p in top_ps)
-    need_min_p_sampling = any(min_p > 0 for min_p in min_ps)
-    sampling_info = types.SimpleNamespace(
-        sampling_mask_batch_indices=None,
-        sampling_seed=None,
+    facts = SamplingFacts.from_top_ks(
+        min(top_ks), max(top_ks), need_top_p=any(top_p != 1.0 for top_p in top_ps), need_min_p=any(min_p > 0 for min_p in min_ps),
+    )
+    sampling_info = SamplingBatchInfo(
+        vocab_size=probs.shape[-1],
         top_ks=torch.tensor(top_ks, dtype=torch.int32, device=probs.device),
         top_ps=torch.tensor(top_ps, dtype=torch.float, device=probs.device),
         min_ps=torch.tensor(min_ps, dtype=torch.float, device=probs.device),
-        need_top_k_sampling=need_top_k_sampling,
-        need_top_p_sampling=need_top_p_sampling,
-        need_min_p_sampling=need_min_p_sampling,
-        max_top_k=max(top_ks),
+        facts=facts,
     )
-    simple_sampling_case = not (need_top_k_sampling or need_top_p_sampling or need_min_p_sampling)
     # _sample_from_probs uses no attribute of self.
-    return Sampler._sample_from_probs(None, probs, sampling_info, None, simple_sampling_case)[0]
+    return Sampler._sample_from_probs(None, probs, sampling_info, None, not facts.truncates)[0]
 
 
 class GroupLogitProcessor(CustomLogitProcessor):
-    """Samples each group's next token from the product of its requests' distributions under the group's sampling
-    parameters, as SGLang's Sampler samples a request's, and leaves it the only finite logit in each of the group's rows.
+    """Picks each request's next token and leaves it the only finite logit in the request's row.
+
+    A prefilling request outputs its last_token. A decoding group samples one token for all of its requests from the
+    product of their distributions under the group's sampling parameters, as SGLang's Sampler samples a request's.
 
     The product is q ∝ Π_k p_k^w_k of p_k, the model under the group's request k, and w_k, the request's weight. A
-    row's custom_params hold its group, the group's size G and its request's weight; its sampling parameters are its
-    request's own. TP ranks sample on their own, so SYNC_TOKEN_IDS_ACROSS_TP has SGLang make them agree.
+    row's custom_params are its request's from group_requests; its sampling parameters are its request's own.
     """
 
     def __call__(self, logits, custom_param_list):
@@ -82,16 +112,19 @@ class GroupLogitProcessor(CustomLogitProcessor):
             custom_param_list: list (B) of dict, each row's custom_params, its request at "__req__"
 
         Returns:
-            (B, V), modified in place; the row of a request with input left to prefill, whose token SGLang discards,
-            as given
+            (B, V), modified in place
 
         Raises:
-            RuntimeError: a group has other than its size of requests sampling in the batch
+            RuntimeError: a group has other than its size of requests decoding in the batch
         """
-        rows = [i for i, params in enumerate(custom_param_list) if params["__req__"].extend_end >= len(params["__req__"].full_untruncated_fill_ids)]
-        if not rows:
-            return logits
-        custom_param_list = [custom_param_list[i] for i in rows]
+        tokens = torch.tensor([params["last_token"] for params in custom_param_list], device=logits.device)
+        rows = [i for i, params in enumerate(custom_param_list) if not is_prefilling(params["__req__"])]
+        if rows:
+            tokens[rows] = self.sample_groups(logits[rows], [custom_param_list[i] for i in rows])
+        return logits.fill_(float("-inf")).scatter_(1, tokens[:, None], 0)
+
+    def sample_groups(self, logits, custom_param_list):
+        """The next token of each row's group, (B) int64, from __call__'s arguments with only decoding requests."""
         groups = {}
         for i, params in enumerate(custom_param_list):
             groups.setdefault(params["group"], []).append(i)
@@ -102,106 +135,109 @@ class GroupLogitProcessor(CustomLogitProcessor):
         rows_group = torch.tensor([group_indices[params["group"]] for params in custom_param_list], device=logits.device)
         weights = torch.tensor([params["weight"] for params in custom_param_list], dtype=torch.double, device=logits.device)
         # Finite, so that the matmul's zeros for other groups' rows give 0, not NaN; 0 · log 0 = 0.
-        weighted_log_p = logits[rows].double().log_softmax(-1).mul_(weights[:, None]).nan_to_num_(nan=0.)
+        weighted_log_p = logits.double().log_softmax(-1).mul_(weights[:, None]).nan_to_num_(nan=0.)
         log_q = torch.nn.functional.one_hot(rows_group).T.double() @ weighted_log_p  # (G, V), unnormalized
         all_sampling_params = [custom_param_list[members[0]]["__req__"].sampling_params for members in groups.values()]
         temperatures = torch.tensor([sampling_params.temperature for sampling_params in all_sampling_params], dtype=torch.double, device=logits.device)
         tokens = sample_tokens(log_q.div_(temperatures[:, None]).softmax(-1).float(), all_sampling_params)
-        logits[rows] = torch.full_like(logits[rows], float("-inf")).scatter_(1, tokens[rows_group, None].long(), 0)
-        return logits
+        return tokens[rows_group].long()
+
+
+def group_reset_for_retract(req, reset_for_retract=Req.reset_for_retract):
+    """Req.reset_for_retract, a group's request leaving its last output token to last_token, as group_requests its
+    prompt's."""
+    if group(req) and not is_prefilling(req):
+        req.sampling_params.custom_params["last_token"] = req.output_ids.pop()
+    reset_for_retract(req)
 
 
 class GroupPrefillAdder(PrefillAdder):
-    """SGLang's PrefillAdder that has a group's requests sample their first token in the same batch.
+    """SGLang's PrefillAdder with group-FCFS: a group waits at the front of the waiting queue until all of its requests
+    fit, which are then all prefilled before the next decode step.
 
-    A group opens at a request of it once the batch has rows for all of its requests. Each of its requests is then
-    prefilled as the scheduler's chunked request, up to its last input token, and parked in scheduler.parked_reqs;
-    once all are, they extend their last input tokens in one batch. Other requests wait while a group is open.
+    Attributes:
+        scheduler: the process's Scheduler, set by get_group_prefill_adder_class
     """
 
-    def __init__(self, *args, scheduler, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.scheduler = scheduler
+    scheduler = None
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
-        open_reqs = [r for r in (*self.scheduler.parked_reqs, self.scheduler.chunked_req) if r is not None and group(r)]
-        open_group = group(open_reqs[0]) if open_reqs else None
-        if open_group is None and group(req) is None:
-            return super().add_one_req(req, has_chunked_req, truncation_align_size)
-        if has_chunked_req:
+        # The memory left does not count the rest of an unfinished chunked request, so only its own group may join it.
+        chunked_req = self.new_chunked_req or self.scheduler.chunked_req
+        if chunked_req is not None and group(req) != group(chunked_req):
             return AddReqResult.OTHER
-        if open_group is not None and group(req) != open_group:
-            return AddReqResult.CONTINUE
-        if open_group is None:
-            size = req.sampling_params.custom_params["size"]
-            num_held_rows = sum(r.kv.holds_kv for r in self.can_run_list)
-            if len(self.can_run_list) + size > self.scheduler.get_num_allocatable_reqs(len(self.running_batch.reqs), running_batch=self.running_batch, num_held_rows=num_held_rows):
+        if group(req):
+            # Requests leave the waiting queue after the pass that adds them.
+            group_reqs = [r for r in self.scheduler.waiting_queue if group(r) == group(req)]
+            is_first = len(group_reqs) == req.sampling_params.custom_params["size"] and req is group_reqs[0]
+            if is_first and not self.fits(group_reqs):
                 return AddReqResult.NO_TOKEN
+        return super().add_one_req(req, has_chunked_req, truncation_align_size)
 
-        context_len = len(req.full_untruncated_fill_ids) - 1 - req.prefix_len
-        self.rem_chunk_tokens = context_len if self.rem_chunk_tokens is None else min(self.rem_chunk_tokens, context_len)
-        result = super().add_one_req(req, has_chunked_req, truncation_align_size)
-        return AddReqResult.OTHER if result == AddReqResult.CONTINUE else result
-
-    def add_chunked_req(self, req):
-        if group(req) is None:
-            return super().add_chunked_req(req)
-        context_len = len(req.full_untruncated_fill_ids) - 1 - req.prefix_len
-        if context_len > 0:
-            self.chunked_req_limit = context_len if self.chunked_req_limit is None else min(self.chunked_req_limit, context_len)
-            return super().add_chunked_req(req)
-
-        if req not in self.scheduler.parked_reqs:
-            self.scheduler.parked_reqs += (req,)
-        parked_reqs = self.scheduler.parked_reqs
-        if len(parked_reqs) < req.sampling_params.custom_params["size"]:
-            return None
-        num_added, attributes, memory_budget_attributes = len(self.can_run_list), dict(vars(self)), dict(vars(self.memory_budget))
-        self.chunked_req_limit = None
-        for parked_req in parked_reqs:
-            parked_req.init_next_round_input()
-            super().add_chunked_req(parked_req)
-        if len(self.can_run_list) - num_added < len(parked_reqs):
-            for parked_req in parked_reqs:
-                parked_req.extend_end = parked_req.prefix_len
-            del self.can_run_list[num_added:]
-            vars(self).update(attributes)
-            vars(self.memory_budget).update(memory_budget_attributes)
-            if not self.running_batch.reqs:
-                raise RuntimeError(f"the KV cache cannot hold group {group(req)} even alone")
-            return req  # stays the chunked request, so that the next prefill retries
-        self.scheduler.parked_reqs = ()
-        return None
+    def fits(self, reqs):
+        """Whether waiting requests all fit in the request slots and the KV memory left, each charged as add_one_req
+        charges it once added."""
+        num_allocatable_reqs = self.scheduler.get_num_allocatable_reqs(
+            len(self.running_batch.reqs), running_batch=self.running_batch, num_held_rows=sum(r.kv.holds_kv for r in self.can_run_list),
+        )
+        num_tokens = sum(
+            self.ceil_paged_tokens(len(r.origin_input_ids) + len(r.output_ids)) + self.per_req_token_overhead + self._admitted_decode_tokens(r)
+            for r in reqs
+        )
+        return len(self.can_run_list) + len(reqs) <= num_allocatable_reqs and num_tokens < self.rem_total_tokens
 
 
-def group_decode_retraction_order(reqs, decode_retraction_order=ScheduleBatch._get_decode_retraction_order):
-    """ScheduleBatch._get_decode_retraction_order with each group's requests moved up to its first."""
+def get_group_prefill_adder_class(self):
+    """Scheduler.get_prefill_adder_class, returning GroupPrefillAdder."""
+    GroupPrefillAdder.scheduler = self
+    return GroupPrefillAdder
+
+
+def get_split_reqs(batch):
+    """The requests of batch whose group is not all in it."""
+    num_reqs = collections.Counter(map(group, batch.reqs))
+    return [req for req in batch.reqs if group(req) and num_reqs[group(req)] < req.sampling_params.custom_params["size"]]
+
+
+def group_update_running_batch(self, batch, update_running_batch=Scheduler.update_running_batch):
+    """Scheduler.update_running_batch, first asserting group-decoding: each group in batch is whole."""
+    split_reqs = get_split_reqs(batch)
+    assert not split_reqs, f"split groups about to decode, requests per group: {dict(collections.Counter(map(group, split_reqs)))}"
+    return update_running_batch(self, batch)
+
+
+def group_decode_retraction_order(reqs, decode_retraction_order=schedule_batch.decode_retraction_order):
+    """schedule_batch.decode_retraction_order with each group's requests moved up to its first."""
     indices = {}
     for i in decode_retraction_order(reqs):
         indices.setdefault(group(reqs[i]) or reqs[i].rid, []).append(i)
     return [i for group_indices in indices.values() for i in group_indices]
 
 
-def group_retract_decode(batch, retract_decode=ScheduleBatch.retract_decode):
-    """ScheduleBatch.retract_decode, then retracting the requests left of each group it retracted part of."""
-    retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(batch)
-    groups = {group(req) for req in retracted_reqs} - {None}
-    keep_indices = [i for i, req in enumerate(batch.reqs) if group(req) not in groups]
-    for i, req in enumerate(batch.reqs):
-        if group(req) in groups:
-            batch.release_req(i, len(keep_indices))
-            retracted_reqs.append(req)
-    batch.filter_batch(keep_indices=keep_indices)
-    return retracted_reqs, new_token_ratio, reqs_to_abort
+def group_retract_decode(*, batch, request_retirer, retract_decode=schedule_batch.retract_decode):
+    """schedule_batch.retract_decode with group-retraction: then retracts the requests left of a group it retracted part
+    of."""
+    retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(batch=batch, request_retirer=request_retirer)
+    split_reqs = get_split_reqs(batch)
+    for req in split_reqs:
+        request_retirer.retract(req, evict_for_req_count=0, offload_kv=True)
+    batch.filter_batch(reqs_to_exclude=split_reqs)
+    return retracted_reqs + split_reqs, new_token_ratio, reqs_to_abort
 
 
 def run_group_scheduler_process(*args, **kwargs):
-    """SGLang's run_scheduler_process, groups admitted by GroupPrefillAdder and retracted by group_retract_decode."""
-    Scheduler.parked_reqs = ()
-    Scheduler.get_prefill_adder_class = lambda self: functools.partial(GroupPrefillAdder, scheduler=self)
-    ScheduleBatch._get_decode_retraction_order = staticmethod(group_decode_retraction_order)
-    ScheduleBatch.retract_decode = group_retract_decode
-    return run_scheduler_process(*args, **kwargs)
+    """SGLang's run_scheduler_process with group-FCFS, group-retraction and group-decoding, Qwen4's PLE table pinned
+    write-combined, and Qwen4's sparse decode run by SGLang's Triton kernel before Hopper."""
+    # With default flags, Linux 6.11 fails to pin more than 2 GB at a time and leaks it until a reboot.
+    CudaRTLibrary.cudaHostAlloc.__defaults__ = (CUDA_HOST_ALLOC_WRITE_COMBINED,)
+    # The default kernel fails to compile before Hopper: https://github.com/sgl-project/sglang/pull/58729
+    qwen_sparse_attn_backend.is_hip = lambda: torch.cuda.get_device_capability()[0] < 9
+    Req.reset_for_retract = group_reset_for_retract
+    Scheduler.get_prefill_adder_class = get_group_prefill_adder_class
+    Scheduler.update_running_batch = group_update_running_batch
+    schedule_batch.decode_retraction_order = group_decode_retraction_order
+    scheduler.retract_decode = group_retract_decode
+    return scheduler.run_scheduler_process(*args, **kwargs)
 
 
 class GroupEngine(Engine):
@@ -249,23 +285,24 @@ async def group_completions(request: GroupCompletionRequest, raw_request: Reques
                 model=request.model, messages=messages, chat_template_kwargs=request.chat_template_kwargs,
             ))
             input_ids.append(prompt.input_ids or tokenizer_manager.tokenizer.encode(prompt.text))
-        custom_params = {"group": uuid.uuid4().hex, "size": size}
-        sampling_params = [
-            {"temperature": request.temperature, "top_k": request.top_k, "top_p": request.top_p, "min_p": request.min_p,
-             "presence_penalty": request.presence_penalty, "repetition_penalty": request.repetition_penalty,
-             "max_new_tokens": request.max_completion_tokens, "custom_params": {**custom_params, "weight": weight}}
-            for weight in request.weights
-        ]
 
         # SGLang would wait forever for a group over these limits, or cut its requests at different lengths.
         info = get_global_state().scheduler_info
         max_running_requests = (await tokenizer_manager.get_internal_state())[0]["effective_max_running_requests_per_dp"]
         num_tokens = [len(ids) + request.max_completion_tokens for ids in input_ids]
+        # GroupPrefillAdder.fits charges this on top of num_tokens to a group retracted at its last token.
+        num_extra_tokens = size * (min(request.max_completion_tokens + 1, CLIP_MAX_NEW_TOKENS) + 2 * get_schedule().page_size)
+        max_total_num_tokens = info["max_total_num_tokens"] - num_extra_tokens
         if size > max_running_requests:
             raise ValueError(f"a group of {size} prompts exceeds the server's {max_running_requests} running requests")
-        if max(num_tokens) > info["max_req_input_len"] or sum(num_tokens) > info["max_total_num_tokens"]:
-            raise ValueError(f"the group's prompts and max_completion_tokens exceed {info['max_req_input_len']} tokens for one prompt or {info['max_total_num_tokens']} in total")
+        if max(num_tokens) > info["max_req_input_len"] or sum(num_tokens) > max_total_num_tokens:
+            raise ValueError(f"the group's prompts and max_completion_tokens exceed {info['max_req_input_len']} tokens for one prompt or {max_total_num_tokens} in total")
 
+        input_ids, sampling_params = group_requests(input_ids, request.weights, {
+            "temperature": request.temperature, "top_k": request.top_k, "top_p": request.top_p, "min_p": request.min_p,
+            "presence_penalty": request.presence_penalty, "repetition_penalty": request.repetition_penalty,
+            "max_new_tokens": request.max_completion_tokens,
+        })
         reqs = GenerateReqInput(input_ids=input_ids, sampling_params=sampling_params, custom_logit_processor=GroupLogitProcessor.to_str())
         # Without the HTTP request, a disconnect cannot abort part of the group, which would stop the server.
         outputs = await tokenizer_manager.generate_request(reqs, None).__anext__()
@@ -275,7 +312,7 @@ async def group_completions(request: GroupCompletionRequest, raw_request: Reques
         "model": request.model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": outputs[0]["text"]},
+            "message": {"role": "assistant", "content": tokenizer_manager.tokenizer.decode(outputs[0]["output_ids"][1:], skip_special_tokens=True)},
             "finish_reason": outputs[0]["meta_info"]["finish_reason"]["type"],
         }],
     }

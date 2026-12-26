@@ -1,6 +1,6 @@
 """Send each batch to the least-loaded matching SGLang worker on Tailscale.
 
-    python sglang_client.py --model qwen-next-instruct --prompt "What is 2 + 2?"
+    python sglang_client.py --model qwen4-35b-a3b --prompt "What is 2 + 2?"
 """
 
 import argparse
@@ -16,6 +16,10 @@ from utils import retry
 
 # Qwen's recommended sampling parameters for general tasks, from each model's card on Hugging Face.
 SAMPLING_PARAMS = {
+    "qwen4-35b-a3b": {
+        "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0},
+        "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0},
+    },
     "qwen-coder-next": {
         "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 40},
     },
@@ -48,8 +52,8 @@ class SGLangClient:
     """
 
     def __init__(
-        self, name="qwen-next-instruct", *, max_new_tokens=8192,
-        enable_thinking=False, reasoning_effort="medium", timeout=3600, sampling_params=None,
+        self, name="qwen4-35b-a3b", *, max_new_tokens=8192,
+        enable_thinking=False, reasoning_effort="low", timeout=3600, sampling_params=None,
     ):
         self.model_name = name
         self.max_new_tokens = max_new_tokens
@@ -103,12 +107,16 @@ class SGLangClient:
 
     def complete(self, url: str, sampling_params: dict) -> str:
         """Returns the response to one request for a chat completion or group completion."""
+        chat_template_kwargs = {"enable_thinking": self.enable_thinking}
+        # Qwen4 rejects a reasoning_effort when thinking is disabled.
+        if self.enable_thinking:
+            chat_template_kwargs["reasoning_effort"] = self.reasoning_effort
         response = self.session.post(
             url, allow_redirects=False, timeout=(15, self.timeout),
             json={
                 "model": self.model_name,
                 "max_completion_tokens": self.max_new_tokens,
-                "chat_template_kwargs": {"enable_thinking": self.enable_thinking, "reasoning_effort": self.reasoning_effort},
+                "chat_template_kwargs": chat_template_kwargs,
                 **sampling_params,
             },
         )
@@ -167,11 +175,11 @@ class SGLangClient:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="qwen-next-instruct", help="Model alias for discovery")
+    parser.add_argument("--model", default="qwen4-35b-a3b", help="Model alias for discovery")
     parser.add_argument("--prompt", nargs="+", default=["What is 2 + 2?"])
     parser.add_argument("--max-new-tokens", type=int, default=8192)
     parser.add_argument("--enable-thinking", action="store_true")
-    parser.add_argument("--reasoning-effort", default="medium")
+    parser.add_argument("--reasoning-effort", default="low")
     args = parser.parse_args()
     client = SGLangClient(
         args.model, max_new_tokens=args.max_new_tokens,
