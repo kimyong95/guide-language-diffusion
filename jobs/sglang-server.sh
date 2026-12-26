@@ -6,7 +6,7 @@ if [[ -f .env ]]; then set -a; source .env; set +a; fi
 : "${TS_AUTHKEY:?missing in .env or the environment}"
 export NCCL_P2P_DISABLE=1
 
-model=${1:-qwen-next-instruct}
+model=${1:-qwen4-35b-a3b}
 port=$(shuf -i 20000-29999 -n 1)
 uid=$(hostname -s)-$$
 socket=/tmp/tailscale-socket/$uid.sock

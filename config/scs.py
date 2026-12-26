@@ -7,7 +7,6 @@ def get_config():
     config.run_name = "scs"
     config.task = ml_collections.ConfigDict()
     config.task.name = "circle-packing"
-    config.task.concurrency = 64
 
     config.L = 100  # number of steps
     config.M = 100  # number of new samples per step

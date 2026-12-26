@@ -17,7 +17,7 @@ decoding each batch (temperature = 0.0) from the product of the prompts' distrib
 prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly improves over the current pool's
 max.
 
-Run python trainer/bo.py --config config/bo.py with a tag:server worker available.
+Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server at tag:server.
 """
 
 import math
@@ -286,7 +286,7 @@ class Trainer(BaseTrainer):
         else:
             prompts = [task.prompt()] * M
         responses = self.client.generate(prompts)
-        rewards = task.evaluate(responses)
+        rewards = self.tasks_client.evaluate(responses)
         return prompts, responses, rewards
 
     def run_bo_step(self, l: int, bo: BayesianOptimizer, prompts: list[str]) -> tuple[list[str], list[float]]:
@@ -306,7 +306,7 @@ class Trainer(BaseTrainer):
         for k in range(self.config.K):
             weights = bo.propose(self.config.B)
             batch = self.client.group_generate([prompts] * self.config.B, weights.tolist(), sampling_params={"temperature": 0.0})
-            rewards = self.task.evaluate(batch)
+            rewards = self.tasks_client.evaluate(batch)
             bo.observe(weights, rewards)
             for i, (w, reward) in enumerate(zip(weights, rewards, strict=True), k * self.config.B + 1):
                 print(f"[step {l + 1} sample {i}] weights={w.tolist()} reward={reward}", flush=True)

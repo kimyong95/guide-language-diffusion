@@ -8,7 +8,6 @@ def get_config():
     config.run_name = "bo"
     config.task = ml_collections.ConfigDict()
     config.task.name = "nonlinear-oscillator-2"
-    config.task.concurrency = 64
 
     config.L = 100  # total number of steps
     config.N = 5    # number of recent distinct prompts to mix

@@ -1,4 +1,4 @@
-"""Evaluate LLM responses for multiple runs, each evaluation on its own CPU core.
+"""Evaluate LLM responses for multiple runs, each evaluation on its own CPU cores.
 
     python tasks_server.py --port 30000
 
@@ -13,6 +13,7 @@ os.environ["OMP_NUM_THREADS"] = "1"  # Read when NumPy and torch are imported, h
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import ctypes
 import math
 import shlex
@@ -26,7 +27,31 @@ import uvicorn
 
 import tasks
 
-GPU_TASKS = (tasks.FluidX3D, tasks.Story, tasks.CrystalStructurePrediction)
+# The CPU cores of one evaluation of each supported task.
+CPU_BUDGET = {
+    "circle-packing": 1,
+    "kissing-number": 1,
+    "sum-difference-sets": 1,
+    "first-autocorrelation-inequality": 1,
+    "second-autocorrelation-inequality": 1,
+    "erdos-minimum-overlap": 1,
+    "uncertainty-inequality": 1,
+    "heilbronn-triangles": 1,
+    "max-min-distance-ratio": 1,
+    "docking-3pbl": 4,
+    "docking-2rgp": 4,
+    "docking-3eml": 4,
+    "csp-kznf3": 1,
+    "csp-bi2f8": 1,
+    "csp-ag6o2": 1,
+    "analogue-circuit-54": 1,
+    "analogue-circuit-58": 1,
+    "analogue-circuit-62": 1,
+    "nonlinear-oscillator-1": 1,
+    "nonlinear-oscillator-2": 1,
+    "bacterial-growth": 1,
+    "stress-strain": 1,
+}
 
 
 def setup_mps():
@@ -52,10 +77,10 @@ def setup_mps():
 
 
 class TasksServer:
-    """An HTTP server evaluating responses on num_cores threads, each pinned to its own CPU core.
+    """An HTTP server evaluating responses on num_cores CPU cores, each evaluation on its task's CPU_BUDGET of them.
 
-    The processes a thread starts inherit its core, so each evaluation uses one core. Evaluations beyond num_cores wait
-    in the order they arrived. A task is constructed at its first request and kept.
+    An evaluation's thread is pinned to its cores, which the processes it starts inherit. Evaluations beyond the free
+    cores wait in the order they arrived. A task is constructed at its first request and kept.
 
     Attributes:
         queue_size: int, evaluations running and waiting
@@ -68,13 +93,19 @@ class TasksServer:
             host: str
             port: int
             num_cores: int, CPU cores to evaluate on, the last of those this process may use
-            gpu_concurrency: int, evaluations at once of each of GPU_TASKS, on each GPU it uses
+            gpu_concurrency: int, evaluations at once of each crystal task on each GPU
         """
         self.num_cores = num_cores
         self.gpu_concurrency = gpu_concurrency
-        cores = sorted(os.sched_getaffinity(0))[-num_cores:]
-        self.pool = ThreadPoolExecutor(num_cores, initializer=lambda: os.sched_setaffinity(0, {cores.pop()}))
-        self.task_names = [name for name, cls in tasks.TASKS_CLS.items() if torch.cuda.device_count() or not issubclass(cls, GPU_TASKS)]
+        self.free_cores = asyncio.Queue()
+        for core in sorted(os.sched_getaffinity(0))[-num_cores:]:
+            self.free_cores.put_nowait(core)
+        self.free_cores_lock = asyncio.Lock()
+        self.pool = ThreadPoolExecutor(num_cores)
+        self.task_names = [
+            name for name, budget in CPU_BUDGET.items()
+            if budget <= num_cores and (torch.cuda.device_count() or not issubclass(tasks.TASKS_CLS[name], tasks.CrystalStructurePrediction))
+        ]
         self.all_tasks: dict[str, asyncio.Task] = {}
         self.queue_size = 0
         self.is_stopping = False
@@ -95,15 +126,32 @@ class TasksServer:
         return [reward if math.isfinite(reward) else None for reward in rewards]
 
     async def evaluate_one(self, task_name: str, response: str) -> float:
-        """Returns the response's reward, waiting for a free core."""
+        """Returns the response's reward, waiting for the task's CPU_BUDGET of free cores."""
         try:
             task, semaphore = await self.get_task(task_name)
-            async with semaphore:
-                [reward] = await asyncio.get_running_loop().run_in_executor(self.pool, task.evaluate, [response])
-            return reward
+            async with semaphore, self.take_cores(CPU_BUDGET[task_name]) as cores:
+                return await asyncio.get_running_loop().run_in_executor(self.pool, self.evaluate_on_cores, task, response, cores)
         finally:
             self.queue_size -= 1
             self.exit_if_done()
+
+    @contextlib.asynccontextmanager
+    async def take_cores(self, num_cores: int):
+        """Yields num_cores free cores, waiting for them in order, and frees them afterwards."""
+        async with self.free_cores_lock:  # One evaluation collects its cores at a time, or two could wait forever for each other's.
+            cores = [await self.free_cores.get() for _ in range(num_cores)]
+        try:
+            yield cores
+        finally:
+            for core in cores:
+                self.free_cores.put_nowait(core)
+
+    @staticmethod
+    def evaluate_on_cores(task, response: str, cores: list[int]) -> float:
+        """Returns the response's reward, evaluated by the calling thread and the processes it starts on cores."""
+        os.sched_setaffinity(0, cores)
+        [reward] = task.evaluate([response])
+        return reward
 
     def get_task(self, task_name: str) -> asyncio.Task:
         """The load_task of task_name, started at its first use and again after a failure."""
@@ -118,13 +166,9 @@ class TasksServer:
         Returns:
             The task and the semaphore of its evaluations at once.
         """
-        cls = tasks.TASKS_CLS[task_name.split("[")[0]]
-        if issubclass(cls, tasks.CrystalStructurePrediction):   # each gpu run [gpu_concurrency] number of evaluations in parallel
+        concurrency = self.num_cores // CPU_BUDGET[task_name]
+        if issubclass(tasks.TASKS_CLS[task_name], tasks.CrystalStructurePrediction):   # each gpu run [gpu_concurrency] number of evaluations in parallel
             concurrency = self.gpu_concurrency * torch.cuda.device_count()
-        elif issubclass(cls, GPU_TASKS):
-            concurrency = self.gpu_concurrency
-        else:
-            concurrency = self.num_cores
         task = await asyncio.to_thread(tasks.get_reward_fn, task_name, concurrency=concurrency)
         return task, asyncio.Semaphore(concurrency)
 
@@ -162,7 +206,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=30000)
     parser.add_argument("--reserved-cores", type=int, default=min(max(math.ceil(0.1 * num_cores), 4), 8), help="CPU cores left free of evaluations (default: 10%%, at least 4 and at most 8)")
-    parser.add_argument("--gpu-concurrency", type=int, default=8, help="Evaluations at once of each GPU task, on each GPU it uses (default: 8)")
+    parser.add_argument("--gpu-concurrency", type=int, default=8, help="Evaluations at once of each crystal task on each GPU (default: 8)")
     args = parser.parse_args()
 
     setup_mps()

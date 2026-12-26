@@ -41,7 +41,7 @@ class TasksClient:
             # A server finishing its last evaluations before it stops answers 503 here.
             self.session.get(f"{url}/ready", timeout=5, allow_redirects=False).raise_for_status()
             data = response.json()
-            return data["queue_size"] if self.task_name.split("[")[0] in data["task_names"] else None
+            return data["queue_size"] if self.task_name in data["task_names"] else None
         except (requests.RequestException, ValueError, KeyError, TypeError) as error:
             logging.warning("Skipping %s: %s", url, error)
             return None

@@ -7,6 +7,7 @@ import torch
 import wandb
 import tasks
 from sglang_client import SGLangClient
+from tasks_client import TasksClient
 
 
 
@@ -35,7 +36,9 @@ class BaseTrainer:
         wandb.init(project="guide-language-diffusion", name=self.config.run_name, config=self.config.to_dict())
 
     def setup_task(self):
-        self.task = tasks.get_reward_fn(self.config.task.name, concurrency=self.config.task.concurrency)
+        """Sets up the task, for its prompts only, and the client of the tasks servers, for its rewards."""
+        self.task = tasks.get_reward_fn(self.config.task.name, concurrency=0)
+        self.tasks_client = TasksClient(self.config.task.name)
 
     def setup_pipeline(self):
         """Sets up the shared SGLang client."""

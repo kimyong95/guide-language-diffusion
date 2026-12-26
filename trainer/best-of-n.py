@@ -9,7 +9,7 @@ A step without a response of finite reward keeps the previous finite dataset unc
 
 Each step logs every reward and response to wandb, -inf and "" included.
 
-Run python trainer/best-of-n.py --config config/best-of-n.py with a tag:server worker available.
+Run python trainer/best-of-n.py --config config/best-of-n.py with an SGLang server and a tasks server at tag:server.
 """
 
 import math
@@ -55,7 +55,7 @@ class Trainer(BaseTrainer):
             else:
                 prompts = [task.prompt()] * M
             responses = self.client.generate(prompts)
-            rewards = torch.tensor(task.evaluate(responses), dtype=torch.float64)
+            rewards = torch.tensor(self.tasks_client.evaluate(responses), dtype=torch.float64)
             dataset = [(response, reward) for response, reward in zip(responses, rewards.tolist()) if math.isfinite(reward)] or dataset
 
             objective_evaluations = (l + 1) * M

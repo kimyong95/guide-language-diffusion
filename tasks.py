@@ -1,5 +1,4 @@
 import os
-import re
 
 # Let Python resolve tasks.* imports while keeping tasks.py as the entry point.
 __path__ = [os.path.join(os.path.dirname(__file__), "tasks")]
@@ -61,9 +60,7 @@ TASKS_CLS = {
 def get_reward_fn(task_name: str, concurrency: int):
     """
     Args:
-        task_name: str, a TASKS_CLS name, e.g. "circle-packing", optionally followed by the class's arguments after
-            concurrency in brackets, comma-separated and passed positionally as str
+        task_name: str, a TASKS_CLS name, e.g. "circle-packing"
         concurrency: int, the task's evaluations at once
     """
-    name, *args = re.findall(r"[\w-]+", task_name)
-    return TASKS_CLS[name](concurrency, *args)
+    return TASKS_CLS[task_name](concurrency)
