@@ -47,7 +47,7 @@ class AnalogueCircuit:
     """
 
     TASK_ID = None  # An Id of problem_set.tsv, e.g. 54.
-    ANALOG_CODER_DIR = os.path.join(PROJECT_ROOT, "packages/AnalogCoderPro")
+    ANALOG_CODER_DIR = os.path.join(PROJECT_ROOT, "baselines/AnalogCoderPro")
     TIMEOUT = 120.0
     METRICS = {  # (name, unit, description) of each target
         "gain": ("voltage gain", "dB", "the DC voltage gain in dB from the differential input to Vout"),

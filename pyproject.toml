@@ -1,4 +1,4 @@
-# git clone --branch v3.9 https://github.com/ProjectPhysX/FluidX3D packages/FluidX3D && make -C packages/FluidX3D Linux -j
+# git clone --branch v3.9 https://github.com/ProjectPhysX/FluidX3D baselines/FluidX3D && make -C baselines/FluidX3D Linux -j
 # pixi install
 # pixi shell
 
@@ -16,7 +16,8 @@ dependencies = [
     "scipy",
     "scikit-learn",
     "botorch",
-    
+    "async-lru",
+
     # code_evo_simple_baselines
     "psutil",
 
@@ -51,7 +52,7 @@ vina = "==1.2.7"  # from conda-forge: PyPI has no linux-aarch64 wheel (its sourc
 numpy = "<2.4"  # else conda picks numpy 2.4+, which sglang (via mistral-common) forbids
 
 [tool.pixi.activation.env]
-PYTHONPATH = "$PIXI_WORKSPACE_ROOT:$PIXI_WORKSPACE_ROOT/packages/code_evo_simple_baselines:$PIXI_WORKSPACE_ROOT/packages/LLM-SR"
+PYTHONPATH = "$PIXI_WORKSPACE_ROOT:$PIXI_WORKSPACE_ROOT/baselines/code_evo_simple_baselines:$PIXI_WORKSPACE_ROOT/baselines/LLM-SR"
 SSL_CERT_FILE = "$CONDA_PREFIX/ssl/cacert.pem"
 
 [tool.pixi.target.linux-64.activation.env]
@@ -117,7 +118,41 @@ requests = "*"
 absl-py = "*"
 tensorboard = "*"
 
+#################### MOLLEO ####################
+
+# rdkit 2023.03 (needed for PyTDC's `from rdkit.six import iteritems`) has no arm build
+[tool.pixi.feature.molleo]
+platforms = ["x86"]
+
+[tool.pixi.feature.molleo.dependencies]
+python = "3.10.*"
+setuptools = "<81"
+rdkit = "2023.03.*"
+numpy = "<2"
+vina = "1.2.*"
+openbabel = "*"
+pdbfixer = "*"
+scipy = "*"
+pandas = "*"
+matplotlib = "*"
+scikit-learn = "*"
+
+[tool.pixi.feature.molleo.pypi-dependencies]
+torch = { version = "*", index = "https://download.pytorch.org/whl/cpu" }
+PyTDC = "==0.4.1"
+pyscreener = "*"
+selfies = "*"
+openai = "*"
+httpx = "*"
+pyyaml = "*"
+joblib = "*"
+tqdm = "*"
+
+[tool.pixi.feature.molleo.activation.env]
+PYTHONPATH = "$PIXI_WORKSPACE_ROOT/baselines/MOLLEO/single_objective"
+
 [tool.pixi.environments]
 matllmsearch = { features = ["matllmsearch"], no-default-feature = true }
 analogcoder = { features = ["analogcoder"], no-default-feature = true }
 llmsr = { features = ["llmsr"], no-default-feature = true }
+molleo = { features = ["molleo"], no-default-feature = true }

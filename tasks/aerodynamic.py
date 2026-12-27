@@ -173,7 +173,7 @@ class FluidX3D(Aerodynamic):
     """
 
     SIMULATION = "a lattice Boltzmann CFD simulation"
-    FLUIDX3D_DIR = os.path.join(PROJECT_ROOT, "packages/FluidX3D")
+    FLUIDX3D_DIR = os.path.join(PROJECT_ROOT, "baselines/FluidX3D")
     DEFINES = {
         r"^#define FP16S\b": "//#define FP16S",
         r"^//#define FP16C\b": "#define FP16C",

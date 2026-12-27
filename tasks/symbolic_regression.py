@@ -39,7 +39,7 @@ class SymbolicRegression:
     """
 
     PROBLEM_NAME = None  # Subdirectory/spec stem under LLMSR_DIR, e.g. "oscillator1".
-    LLMSR_DIR = os.path.join(PROJECT_ROOT, "packages/LLM-SR")
+    LLMSR_DIR = os.path.join(PROJECT_ROOT, "baselines/LLM-SR")
     TIMEOUT = 30.0
     INSTRUCTION = inspect.cleandoc("""
         You are a helpful assistant tasked with discovering mathematical function structures for scientific systems. Complete the 'equation' function below, considering the physical meaning and relationships of inputs.

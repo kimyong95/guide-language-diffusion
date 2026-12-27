@@ -62,7 +62,7 @@ class CrystalStructurePrediction:
     """
 
     COMPOUND = None  # The unit cell's composition, e.g. "KZnF3".
-    MATLLMSEARCH_DIR = os.path.join(PROJECT_ROOT, "packages/MatLLMSearch")
+    MATLLMSEARCH_DIR = os.path.join(PROJECT_ROOT, "baselines/MatLLMSearch")
     SEED_PATH = os.path.join(MATLLMSEARCH_DIR, "data/band_gap_processed_5000.csv")
     RANDOM_SEED = 42
     MAX_SEEDS = 50
