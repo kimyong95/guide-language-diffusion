@@ -1,4 +1,4 @@
-"""Generate each response on the least-loaded matching SGLang server on Tailscale.
+"""Generate each response on the matching SGLang server with the fewest queued requests on Tailscale.
 
     python sglang_client.py --model qwen4-35b-a3b --prompt "What is 2 + 2?"
 """
@@ -54,12 +54,12 @@ class SGLangClient(TailscaleClient):
         self.sampling_params = sampling_params or SAMPLING_PARAMS[name]["thinking" if enable_thinking else "instruct"]
 
     async def get_workload(self, url: str) -> int | None:
-        """Returns the running plus queued request count, or None if the server serves another model."""
+        """Returns the queued request count, or None if the server serves another model."""
         model_info = (await self.get(f"{url}/model_info")).json()
         if model_info["served_model_name"] != self.model_name:
             return None
         ranks = (await self.get(f"{url}/v1/loads?include=core")).json()["loads"]
-        return sum(rank["num_running_reqs"] + rank["num_waiting_reqs"] for rank in ranks) if ranks else None
+        return sum(rank["num_waiting_reqs"] for rank in ranks) if ranks else None
 
     async def complete(self, path: str, data: dict, sampling_params: dict | None, workload: int = 1) -> str:
         """Returns the response to one request for a chat completion or group completion."""
