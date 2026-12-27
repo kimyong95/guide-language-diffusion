@@ -37,7 +37,7 @@ class BaseTrainer:
 
     def setup_task(self):
         """Sets up the task, for its prompts only, and the client of the tasks servers, for its rewards."""
-        self.task = tasks.get_reward_fn(self.config.task.name, concurrency=0)
+        self.task = tasks.get_reward_fn(self.config.task.name, concurrency=1)
         self.tasks_client = TasksClient(self.config.task.name)
 
     def setup_pipeline(self):
