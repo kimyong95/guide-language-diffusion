@@ -120,33 +120,26 @@ tensorboard = "*"
 
 #################### MOLLEO ####################
 
-# rdkit 2023.03 (needed for PyTDC's `from rdkit.six import iteritems`) has no arm build
+# rdkit-pypi (from PyTDC 0.4.1, includes rdkit.six) has no arm build
 [tool.pixi.feature.molleo]
 platforms = ["x86"]
 
 [tool.pixi.feature.molleo.dependencies]
 python = "3.10.*"
 setuptools = "<81"
-rdkit = "2023.03.*"
 numpy = "<2"
-vina = "1.2.*"
-openbabel = "*"
-pdbfixer = "*"
-scipy = "*"
-pandas = "*"
-matplotlib = "*"
-scikit-learn = "*"
+vina = "==1.2.7"
 
 [tool.pixi.feature.molleo.pypi-dependencies]
 torch = { version = "*", index = "https://download.pytorch.org/whl/cpu" }
 PyTDC = "==0.4.1"
-pyscreener = "*"
+rdkit = "<2023.9"
+meeko = "==0.5.1"  # 0.6+ requires RDKit Mol.HasQuery (unavailable in rdkit-pypi 2022.9.5) and gemmi
 selfies = "*"
 openai = "*"
 httpx = "*"
 pyyaml = "*"
-joblib = "*"
-tqdm = "*"
+rd-filters = { git = "https://github.com/PatWalters/rd_filters.git" }
 
 [tool.pixi.feature.molleo.activation.env]
 PYTHONPATH = "$PIXI_WORKSPACE_ROOT/baselines/MOLLEO/single_objective"
