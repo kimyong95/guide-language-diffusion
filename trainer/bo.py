@@ -13,9 +13,9 @@ BoTorch's SingleTaskGP (reward-GP, exact MLL) and SingleTaskVariationalGP with B
 variational ELBO) sharing isotropic RBF kernels with BoTorch's dimension-scaled LogNormal lengthscale prior,
 Standardize(m=1) outcome normalization (routing lower outliers to invalid via MAD with MeanAD fallback), and
 Soft-weighted Thompson Sampling via draw_matheron_paths (drawing random weights on B for the first BO batch), greedily
-decoding each batch (temperature = 0.0) from the product of the prompts' distributions weighted by w, and enrolls a new
-prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly improves over the current pool's
-max.
+decoding each batch (temperature = 0.0, no penalties) from the product of the prompts' distributions weighted by w, and
+enrolls a new prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly improves over the
+current pool's max.
 
 Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server on Tailscale.
 """
@@ -289,7 +289,8 @@ class Trainer(BaseTrainer):
 
     async def group_generate_and_evaluate(self, prompts: list[str], weights: list[float]) -> tuple[str, float]:
         """Returns the greedy response to the prompts mixed by the weights and its reward."""
-        response = await self.client.group_generate(prompts, weights, sampling_params={"temperature": 0.0})
+        sampling_params = {"temperature": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
+        response = await self.client.group_generate(prompts, weights, sampling_params=sampling_params)
         reward = await self.tasks_client.evaluate(response)
         return response, reward
 
