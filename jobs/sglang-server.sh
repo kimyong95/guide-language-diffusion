@@ -1,5 +1,5 @@
 #!/bin/bash -l
-# Serve one model on this machine's CUDA_VISIBLE_DEVICES, reachable at tag:server's TCP 8080.
+# Serve one model on this machine's CUDA_VISIBLE_DEVICES, reachable at tag:sglang-server's TCP 8080.
 # Usage: CUDA_VISIBLE_DEVICES=2,3 jobs/sglang-server.sh [MODEL] [SGLANG_FLAGS...]
 set -e
 if [[ -f .env ]]; then set -a; source .env; set +a; fi
@@ -25,7 +25,7 @@ server=$!
 until curl -sf -o /dev/null "http://127.0.0.1:$port/health"; do kill -0 $server; sleep 5; done
 
 # Read from stdin so the key stays out of the process list.
-tailscale --socket="$socket" up --auth-key=file:/dev/stdin --hostname="$uid" --advertise-tags=tag:server --timeout=60s <<<"$TS_AUTHKEY"
+tailscale --socket="$socket" up --auth-key=file:/dev/stdin --hostname="$uid" --advertise-tags=tag:sglang-server --timeout=60s <<<"$TS_AUTHKEY"
 tailscale --socket="$socket" serve --bg --yes --tcp=8080 "tcp://127.0.0.1:$port"
 
 wait -n

@@ -1,7 +1,7 @@
 """Searches config.task.name's programs toward a higher reward by sequential conditioned sampling with config.model.name
 inside SGLang, no training, conditioning each step on the best responses of the latest step.
 
-Every one of config.L steps samples config.M responses under the client's SAMPLING_PARAMS, all M in one generate call,
+Every one of config.L steps samples config.M responses under the client's SAMPLING_PARAMS, all M at once,
 and evaluates each once: each to the task's prompt before any finite response has been seen, otherwise to its
 prompt_with_rewards using the dataset's top 1 to config.E finite responses with distinct contexts and distinct
 rewards (used as-is without padding when fewer than config.E exist), so all config.M responses share the same prompt.
@@ -9,9 +9,10 @@ A step without a response of finite reward keeps the previous finite dataset unc
 
 Each step logs every reward and response to wandb, -inf and "" included.
 
-Run python trainer/best-of-n.py --config config/best-of-n.py with an SGLang server and a tasks server at tag:server.
+Run python trainer/best-of-n.py --config config/best-of-n.py with an SGLang server and a tasks server on Tailscale.
 """
 
+import asyncio
 import math
 import sys
 
@@ -44,7 +45,7 @@ class Trainer(BaseTrainer):
             rewards.add(reward)
         return selected
 
-    def run(self):
+    async def run(self):
         """Runs config.L steps of sampling config.M responses, evaluating them and updating the dataset."""
         task, L, M = self.task, self.config.L, self.config.M
         dataset = []
@@ -54,8 +55,8 @@ class Trainer(BaseTrainer):
                 prompts = [task.prompt_with_rewards([r for r, _ in examples], [v for _, v in examples])] * M
             else:
                 prompts = [task.prompt()] * M
-            responses = self.client.generate(prompts)
-            rewards = torch.tensor(self.tasks_client.evaluate(responses), dtype=torch.float64)
+            responses, rewards = zip(*await asyncio.gather(*map(self.generate_and_evaluate, prompts)))
+            rewards = torch.tensor(rewards, dtype=torch.float64)
             dataset = [(response, reward) for response, reward in zip(responses, rewards.tolist()) if math.isfinite(reward)] or dataset
 
             objective_evaluations = (l + 1) * M
@@ -69,4 +70,4 @@ if __name__ == "__main__":
     config_flags.DEFINE_config_file("config", "config/best-of-n.py", "Sequential conditioned sampling on the best responses configuration.")
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)
-    trainer.run()
+    asyncio.run(trainer.run())

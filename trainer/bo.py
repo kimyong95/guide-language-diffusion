@@ -17,9 +17,10 @@ decoding each batch (temperature = 0.0) from the product of the prompts' distrib
 prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly improves over the current pool's
 max.
 
-Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server at tag:server.
+Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server on Tailscale.
 """
 
+import asyncio
 import math
 import sys
 
@@ -27,6 +28,7 @@ import torch
 import torch.nn.functional as F
 import wandb
 from absl import flags
+from botorch.exceptions import ModelFittingError
 from botorch.fit import fit_gpytorch_mll
 from botorch.models import SingleTaskGP, SingleTaskVariationalGP
 from botorch.models.transforms.outcome import Standardize
@@ -83,6 +85,14 @@ def sample_weights(num: int, N: int, dtype: torch.dtype) -> torch.Tensor:
     direction = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-12)
     radii = radius * torch.rand(num, 1, dtype=dtype)
     return 1.0 / N + radii * direction
+
+
+def fit_mll(mll: ExactMarginalLogLikelihood | VariationalELBO):
+    """Fits mll's GP, accepting an abnormal L-BFGS-B stop once all of BoTorch's attempts have failed."""
+    try:
+        fit_gpytorch_mll(mll)
+    except ModelFittingError:
+        fit_gpytorch_mll(mll, warning_handler=lambda warning: True)
 
 
 class BayesianOptimizer:
@@ -187,7 +197,7 @@ class BayesianOptimizer:
                 covar_module=self.make_covar_module(),
                 outcome_transform=Standardize(m=1),
             )
-            fit_gpytorch_mll(ExactMarginalLogLikelihood(reward_gp.likelihood, reward_gp))
+            fit_mll(ExactMarginalLogLikelihood(reward_gp.likelihood, reward_gp))
             self.reward_gp = reward_gp
         else:
             self.valid_rewards = torch.empty(0, dtype=torch.float64)
@@ -202,7 +212,7 @@ class BayesianOptimizer:
             inducing_points=min(n, 128),
             learn_inducing_points=False,
         )
-        fit_gpytorch_mll(VariationalELBO(validity_gp.likelihood, validity_gp.model, num_data=n))
+        fit_mll(VariationalELBO(validity_gp.likelihood, validity_gp.model, num_data=n))
         validity_gp.eval()
         self.validity_gp = validity_gp
 
@@ -277,7 +287,13 @@ class Trainer(BaseTrainer):
             rewards.add(reward)
         return selected
 
-    def run_best_of_n_step(self, dataset: list[tuple[str, float]]) -> tuple[list[str], list[str], list[float]]:
+    async def group_generate_and_evaluate(self, prompts: list[str], weights: list[float]) -> tuple[str, float]:
+        """Returns the greedy response to the prompts mixed by the weights and its reward."""
+        response = await self.client.group_generate(prompts, weights, sampling_params={"temperature": 0.0})
+        reward = await self.tasks_client.evaluate(response)
+        return response, reward
+
+    async def run_best_of_n_step(self, dataset: list[tuple[str, float]]) -> tuple[list[str], tuple[str, ...], tuple[float, ...]]:
         """Runs one best-of-n warmup step using dataset's top <= E valid examples, or the base prompt if none."""
         task, M = self.task, self.config.M
         if dataset:
@@ -285,11 +301,10 @@ class Trainer(BaseTrainer):
             prompts = [task.prompt_with_rewards([r for r, _ in examples], [v for _, v in examples])] * M
         else:
             prompts = [task.prompt()] * M
-        responses = self.client.generate(prompts)
-        rewards = self.tasks_client.evaluate(responses)
+        responses, rewards = zip(*await asyncio.gather(*map(self.generate_and_evaluate, prompts)))
         return prompts, responses, rewards
 
-    def run_bo_step(self, l: int, bo: BayesianOptimizer, prompts: list[str]) -> tuple[list[str], list[float]]:
+    async def run_bo_step(self, l: int, bo: BayesianOptimizer, prompts: list[str]) -> tuple[list[str], list[float]]:
         """Hot-swaps prompts if changed, then runs K BO updates of batch size B before returning all M results.
 
         Args:
@@ -305,8 +320,7 @@ class Trainer(BaseTrainer):
         step_rewards = []
         for k in range(self.config.K):
             weights = bo.propose(self.config.B)
-            batch = self.client.group_generate([prompts] * self.config.B, weights.tolist(), sampling_params={"temperature": 0.0})
-            rewards = self.tasks_client.evaluate(batch)
+            batch, rewards = zip(*await asyncio.gather(*(self.group_generate_and_evaluate(prompts, w) for w in weights.tolist())))
             bo.observe(weights, rewards)
             for i, (w, reward) in enumerate(zip(weights, rewards, strict=True), k * self.config.B + 1):
                 print(f"[step {l + 1} sample {i}] weights={w.tolist()} reward={reward}", flush=True)
@@ -314,7 +328,7 @@ class Trainer(BaseTrainer):
             step_rewards.extend(rewards)
         return responses, step_rewards
 
-    def run(self):
+    async def run(self):
         """Runs best-of-n warmup steps (starting with an empty pool), always enrolling each distinct prompt sorted
         ascending by best reward while len(recent_prompts) < N. Once N prompts are enrolled, runs BO over the N active
         prompts, enrolling a new prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly
@@ -327,10 +341,10 @@ class Trainer(BaseTrainer):
         for l in range(L):
             active_prompts = list(recent_prompts)
             if len(active_prompts) >= N:
-                responses, rewards = self.run_bo_step(l, bo, active_prompts)
+                responses, rewards = await self.run_bo_step(l, bo, active_prompts)
                 prompts = [None] * M
             else:
-                prompts, responses, rewards = self.run_best_of_n_step(dataset)
+                prompts, responses, rewards = await self.run_best_of_n_step(dataset)
 
             step_dataset = [(response, reward) for response, reward in zip(responses, rewards) if math.isfinite(reward)]
             dataset = step_dataset or dataset
@@ -365,4 +379,4 @@ if __name__ == "__main__":
     )
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)
-    trainer.run()
+    asyncio.run(trainer.run())

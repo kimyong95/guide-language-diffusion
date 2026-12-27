@@ -1,9 +1,9 @@
 from typing import List, Union
+import asyncio
 import collections
 from functools import wraps
 import inspect
 import logging
-import time
 from typing import List, Union
 import einops
 import torch
@@ -145,7 +145,7 @@ def func_cache(max_size: int = 1024):
 
 
 def retry(exceptions, attempts: int = 10, delay: float = 30.0):
-    """A decorator to call a function again when it raises one of exceptions, raising the last attempt's.
+    """A decorator to call an async function again when it raises one of exceptions, raising the last attempt's.
 
     Args:
         exceptions: exception class, or tuple of them, to retry on; others are raised at once
@@ -154,14 +154,14 @@ def retry(exceptions, attempts: int = 10, delay: float = 30.0):
     """
     def decorator(func):
         @wraps(func)
-        def wrapper(*args, **kwargs):
+        async def wrapper(*args, **kwargs):
             for attempt in range(1, attempts):
                 try:
-                    return func(*args, **kwargs)
+                    return await func(*args, **kwargs)
                 except exceptions as error:
-                    logging.warning("%s failed, attempt %d of %d: %s", func.__name__, attempt, attempts, error)
-                    time.sleep(delay)
-            return func(*args, **kwargs)
+                    logging.warning("%s failed, attempt %d of %d: %r", func.__name__, attempt, attempts, error)
+                    await asyncio.sleep(delay)
+            return await func(*args, **kwargs)
 
         return wrapper
     return decorator

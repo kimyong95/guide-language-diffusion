@@ -6,16 +6,18 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import FastAPI
+from fastapi import Body, FastAPI
 from fastapi.responses import FileResponse
 import requests
 import uvicorn
 
-from sglang_monitor import get_json, request, stop, tailscale_peers
+from sglang_monitor import get_json, request, stop_server, tailscale_peers
+
+TAG = "tag:tasks-server"
 
 app = FastAPI()
-app.post("/api/stop")(stop)
 
 
 def server_status(peer: dict) -> dict | None:
@@ -26,7 +28,7 @@ def server_status(peer: dict) -> dict | None:
 
     Returns:
         The server's name, ip, status, "up" or "not-ready" (/ready fails, as after /stop), and queue_size, its
-        evaluations running and waiting. None for a peer that does not answer /queue_size, as an SGLang server.
+        evaluations running and waiting. None for a peer that is offline or does not answer.
     """
     if not peer["online"]:
         return None
@@ -47,9 +49,15 @@ def index() -> FileResponse:
 @app.get("/api/servers")
 def servers() -> list[dict]:
     """Returns every tasks server's server_status."""
-    peers = tailscale_peers()
+    peers = tailscale_peers(TAG)
     with ThreadPoolExecutor(max_workers=max(1, len(peers))) as pool:
         return [server for server in pool.map(server_status, peers) if server is not None]
+
+
+@app.post("/api/stop")
+def stop(ip: Annotated[str, Body(embed=True)]) -> None:
+    """Stops the tasks server at ip."""
+    stop_server(TAG, ip)
 
 
 def main():

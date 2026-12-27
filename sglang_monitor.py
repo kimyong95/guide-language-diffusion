@@ -16,30 +16,31 @@ import requests
 import uvicorn
 
 SERVER_PORT = 8080
+TAG = "tag:sglang-server"
 
 app = FastAPI()
 
 
-def tailscale_peers() -> list[dict]:
-    """Lists the tag:server peers on Tailscale, online or not, by name."""
+def tailscale_peers(tag: str) -> list[dict]:
+    """Lists the peers with tag on Tailscale, online or not, by name."""
     status = json.loads(subprocess.check_output(["tailscale", "status", "--json"], timeout=10))
     peers = [
         {"name": peer["HostName"], "ip": ip, "online": peer["Online"]}
-        for peer in (status.get("Peer") or {}).values() if "tag:server" in (peer.get("Tags") or [])
+        for peer in (status.get("Peer") or {}).values() if tag in (peer.get("Tags") or [])
         for ip in (peer.get("TailscaleIPs") or []) if ":" not in ip
     ]
     return sorted(peers, key=lambda peer: (peer["name"], peer["ip"]))
 
 
 def request(method: str, ip: str, path: str) -> requests.Response:
-    """Sends a request to the SGLang server at ip, bypassing any proxy."""
+    """Sends a request to the server at ip, bypassing any proxy."""
     with requests.Session() as session:
         session.trust_env = False
         return session.request(method, f"http://{ip}:{SERVER_PORT}{path}", timeout=5, allow_redirects=False)
 
 
 def get_json(ip: str, path: str) -> dict:
-    """Returns the JSON response of a GET request to the SGLang server at ip."""
+    """Returns the JSON response of a GET request to the server at ip."""
     response = request("GET", ip, path)
     response.raise_for_status()
     return response.json()
@@ -92,20 +93,25 @@ def index() -> FileResponse:
 @app.get("/api/servers")
 def servers() -> list[dict]:
     """Returns every server's server_status."""
-    peers = tailscale_peers()
+    peers = tailscale_peers(TAG)
     with ThreadPoolExecutor(max_workers=max(1, len(peers))) as pool:
         return list(pool.map(server_status, peers))
 
 
-@app.post("/api/stop")
-def stop(ip: Annotated[str, Body(embed=True)]) -> None:
-    """Sends /stop to the server at ip."""
-    if ip not in [peer["ip"] for peer in tailscale_peers()]:
+def stop_server(tag: str, ip: str) -> None:
+    """Sends /stop to the server at ip, which must have tag."""
+    if ip not in [peer["ip"] for peer in tailscale_peers(tag)]:
         raise HTTPException(404, f"No server at {ip}")
     try:
         request("POST", ip, "/stop").raise_for_status()
     except requests.RequestException as error:
         raise HTTPException(502, str(error))
+
+
+@app.post("/api/stop")
+def stop(ip: Annotated[str, Body(embed=True)]) -> None:
+    """Stops the SGLang server at ip."""
+    stop_server(TAG, ip)
 
 
 def main():
