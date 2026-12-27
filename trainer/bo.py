@@ -12,10 +12,10 @@ config.B optimizing mixing weights w directly on the constraint ball B = {w : Σ
 BoTorch's SingleTaskGP (reward-GP, exact MLL) and SingleTaskVariationalGP with BernoulliLikelihood (probit validity-GP,
 variational ELBO) sharing isotropic RBF kernels with BoTorch's dimension-scaled LogNormal lengthscale prior,
 Standardize(m=1) outcome normalization (routing lower outliers to invalid via MAD with MeanAD fallback), and
-Soft-weighted Thompson Sampling via draw_matheron_paths (drawing random weights on B for the first BO batch), greedily
-decoding each batch (temperature = 0.0, no penalties) from the product of the prompts' distributions weighted by w, and
-enrolls a new prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly improves over the
-current pool's max.
+Soft-weighted Thompson Sampling via draw_matheron_paths, or log EI + log P(valid | w) maximization when config.B is 1
+(drawing random weights on B for the first BO batch), greedily decoding each batch (temperature = 0.0, no penalties)
+from the product of the prompts' distributions weighted by w, and enrolls a new prompt (evicting the
+lowest-reward/oldest) only when its best example's reward strictly improves over the current pool's max.
 
 Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server on Tailscale.
 """
@@ -28,6 +28,7 @@ import torch
 import torch.nn.functional as F
 import wandb
 from absl import flags
+from botorch.acquisition import LogExpectedImprovement
 from botorch.exceptions import ModelFittingError
 from botorch.fit import fit_gpytorch_mll
 from botorch.models import SingleTaskGP, SingleTaskVariationalGP
@@ -104,7 +105,7 @@ class BayesianOptimizer:
     BernoulliLikelihood (probit) fit on all observations (treating non-finite rewards and lower outliers from
     filter_outlier as invalid). Both share isotropic RBF kernels with BoTorch's dimension-scaled LogNormal lengthscale
     prior mapped to the ball B_N. Each batch draws posterior paths via draw_matheron_paths and maximizes
-    log softplus((f^(b) - y_best) / y_std) + log Φ(g^(b)).
+    log softplus((f^(b) - y_best) / y_std) + log Φ(g^(b)); a batch of one maximizes log EI(w) + log P(valid | w) instead.
     """
 
     def __init__(self, N: int, num_candidates: int):
@@ -217,7 +218,7 @@ class BayesianOptimizer:
         self.validity_gp = validity_gp
 
     def propose(self, size: int) -> torch.Tensor:
-        """Selects a batch by Soft-weighted Thompson Sampling using BoTorch's draw_matheron_paths."""
+        """Selects a batch by Soft-weighted Thompson Sampling, or the maximizer of log EI + log P(valid | w) if size is 1."""
         n = len(self.obs_rewards)
         n_v = len(self.valid_idx)
         if n == 0:
@@ -249,6 +250,14 @@ class BayesianOptimizer:
         X_cand[:, :self.N] = W_cand
 
         with torch.no_grad():
+            if size == 1:
+                # Maximize log EI(w) + log P(valid | w), where P(valid | w) = Φ(μ_g / √(1 + σ_g²)).
+                g = self.validity_gp.posterior(X_cand)
+                score = torch.special.log_ndtr(g.mean / (1.0 + g.variance).sqrt()).squeeze(-1)
+                if self.reward_gp is not None:
+                    score = score + LogExpectedImprovement(self.reward_gp, best_f=self.valid_rewards.max())(X_cand[:, None])
+                return W_cand[score.argmax(dim=-1, keepdim=True)].clone()
+
             g_samp = draw_matheron_paths(self.validity_gp, sample_shape=torch.Size([size]))(X_cand)
             if self.reward_gp is None:
                 return W_cand[g_samp.argmax(dim=-1)].clone()
