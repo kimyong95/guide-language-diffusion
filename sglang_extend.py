@@ -19,7 +19,6 @@ import uuid
 import torch
 from fastapi import Request
 from pydantic import BaseModel, FiniteFloat, PositiveInt
-from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from sglang.srt.entrypoints.engine import Engine
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.layers.attention import qwen_sparse_attn_backend
@@ -35,8 +34,6 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingF
 
 # Read by the scheduler processes, spawned after this import, so that every TP rank takes the same token.
 os.environ["SGLANG_SYNC_TOKEN_IDS_ACROSS_TP"] = "1"
-
-CUDA_HOST_ALLOC_WRITE_COMBINED = 4  # cudaHostAllocWriteCombined in cuda_runtime_api.h
 
 
 def group(req):
@@ -230,10 +227,8 @@ def group_retract_decode(*, batch, request_retirer, retract_decode=schedule_batc
 
 
 def run_group_scheduler_process(*args, **kwargs):
-    """SGLang's run_scheduler_process with group-FCFS, group-retraction and group-decoding, Qwen4's PLE table pinned
-    write-combined, and Qwen4's sparse decode run by SGLang's Triton kernel before Hopper."""
-    # With default flags, Linux 6.11 fails to pin more than 2 GB at a time and leaks it until a reboot.
-    CudaRTLibrary.cudaHostAlloc.__defaults__ = (CUDA_HOST_ALLOC_WRITE_COMBINED,)
+    """SGLang's run_scheduler_process with group-FCFS, group-retraction and group-decoding, and Qwen4's sparse decode run
+    by SGLang's Triton kernel before Hopper."""
     # The default kernel fails to compile before Hopper: https://github.com/sgl-project/sglang/pull/58729
     qwen_sparse_attn_backend.is_hip = lambda: torch.cuda.get_device_capability()[0] < 9
     Req.reset_for_retract = group_reset_for_retract
