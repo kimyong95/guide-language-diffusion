@@ -55,20 +55,24 @@ class Story:
         """PROMPT_TEMPLATE, the prompt of SCS's first generation."""
         return self.PROMPT_TEMPLATE
 
-    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, *, responses: list[str] | None = None, contexts: list[str] | None = None, rewards: list[float]) -> str:
         """Every response's story as a reference of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
         with its reward, numbered from 1 in the given order, for SCS's later generations.
 
         Args:
-            responses: list (G) of str, G ≥ 1, each nonempty after stripping
+            responses: list (G) of str, G ≥ 1, each nonempty after stripping, or None if contexts is provided
+            contexts: list (G) of str, G ≥ 1, extracted stories, or None if responses is provided
             rewards: list (G) of float, each response's evaluate, finite
 
         Returns:
             str
         """
+        assert (responses is None) != (contexts is None), "Exactly one of responses or contexts must be provided"
+        if contexts is None:
+            contexts = [self.extract_in_context(response) for response in responses]
         in_contexts = []
-        for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=reward, story=self.extract_in_context(response)))
+        for i, (reward, context) in enumerate(zip(rewards, contexts), 1):
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=reward, story=context))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
 
     def extract_in_context(self, response: str) -> str:

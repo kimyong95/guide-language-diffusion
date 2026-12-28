@@ -322,7 +322,7 @@ class Trainer(BaseTrainer):
         task, M = self.task, self.config.M
         if dataset:
             examples = self.select_in_contexts(dataset)
-            prompts = [task.prompt_with_rewards([r for r, _ in examples], [v for _, v in examples])] * M
+            prompts = [task.prompt_with_rewards(responses=[r for r, _ in examples], rewards=[v for _, v in examples])] * M
         else:
             prompts = [task.prompt()] * M
         responses, rewards = zip(*await asyncio.gather(*map(self.generate_and_evaluate, prompts)))
@@ -374,7 +374,7 @@ class Trainer(BaseTrainer):
             dataset = step_dataset or dataset
             examples = self.select_in_contexts(step_dataset)
             if examples and (len(recent_prompts) < N or examples[0][1] > max(recent_prompts.values())):
-                prompt = task.prompt_with_rewards([response for response, _ in examples], [reward for _, reward in examples])
+                prompt = task.prompt_with_rewards(responses=[response for response, _ in examples], rewards=[reward for _, reward in examples])
                 if prompt not in recent_prompts:
                     recent_prompts[prompt] = examples[0][1]
                     recent_prompts = dict(sorted(recent_prompts.items(), key=lambda item: item[1])[-N:])

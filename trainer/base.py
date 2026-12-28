@@ -33,7 +33,12 @@ class BaseTrainer:
         torch.manual_seed(self.config.seed)
 
     def setup_wandb(self):
-        wandb.init(project="guide-language-diffusion", name=self.config.run_name, config=self.config.to_dict())
+        wandb.init(
+            project="guide-language-diffusion",
+            name=self.config.run_name,
+            config=self.config.to_dict(),
+            settings=wandb.Settings(x_file_stream_transmit_interval=60),
+        )
 
     def setup_task(self):
         """Sets up the task, for its prompts only, and the client of the tasks servers, for its rewards."""

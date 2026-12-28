@@ -80,19 +80,23 @@ class Aerodynamic:
         """Returns the prompt for the first generation."""
         return self.PROMPT_TEMPLATE.format(instruction=self.instruction)
 
-    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, *, responses: list[str] | None = None, contexts: list[str] | None = None, rewards: list[float]) -> str:
         """Returns the instruction with previous solutions and their drag coefficients.
 
         Args:
-            responses: Responses containing scripts, in example order.
+            responses: Responses containing scripts, in example order, or None if contexts is provided.
+            contexts: Extracted scripts, in example order, or None if responses is provided.
             rewards: Corresponding finite rewards, each equal to -C_d.
 
         Returns:
             One prompt requesting an improved solution.
         """
+        assert (responses is None) != (contexts is None), "Exactly one of responses or contexts must be provided"
+        if contexts is None:
+            contexts = [self.extract_in_context(response) for response in responses]
         in_contexts = []
-        for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, code=self.extract_in_context(response)))
+        for i, (reward, context) in enumerate(zip(rewards, contexts), 1):
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric=-reward, code=context))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
 
     def extract_in_context(self, response: str) -> str | None:

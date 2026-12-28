@@ -184,18 +184,24 @@ class CrystalStructurePrediction:
         """prompt_with_references of up to PARENT_SIZE seeds drawn at random, the prompt of SCS's first generation."""
         return self.prompt_with_references(random.sample(self.seeds, min(self.PARENT_SIZE, len(self.seeds))))
 
-    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, *, responses: list[str] | None = None, contexts: list[str] | None = None, rewards: list[float]) -> str:
         """following MatLLMSearch that does NOT include the reward (E_d) in the prompt
 
         Args:
-            responses: list (G) of str, G ≥ 1, each holding a valid structure
+            responses: list (G) of str, G ≥ 1, each holding a valid structure, or None if contexts is provided
+            contexts: list (G) of str, G ≥ 1, extracted POSCAR strings, or None if responses is provided
             rewards: list (G) of float, each response's evaluate, finite
 
         Returns:
             str
         """
-        ranked = sorted(zip(rewards, responses), key=lambda item: item[0], reverse=True)
-        return self.prompt_with_references([self.parse_structure(response) for _, response in ranked])
+        assert (responses is None) != (contexts is None), "Exactly one of responses or contexts must be provided"
+        if contexts is None:
+            structures = [self.parse_structure(response) for response in responses]
+        else:
+            structures = [Structure.from_str(context, fmt="poscar") for context in contexts]
+        ranked = sorted(zip(rewards, structures), key=lambda item: item[0], reverse=True)
+        return self.prompt_with_references([structure for _, structure in ranked])
 
     def prompt_with_references(self, structures: list[Structure]) -> str:
         """PROMPT_PATTERN_CSP for COMPOUND and REPRODUCTION_SIZE, with the structures for reference in the JSON that

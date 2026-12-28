@@ -1,17 +1,16 @@
 """Searches for higher rewards by mixing the most recent prompts, one response at a time.
 
-Like bo.py with a batch of one, every response sampled under the client's default sampling params. Every response of
-finite reward is kept in a single archive across both stages. The prompts are kept sorted ascending by the reward of
-their best example. Two stages share a budget of config.L evaluations:
+Like bo.py with a batch of one, every response sampled under the client's default sampling params. The mixture prompts
+are kept sorted ascending by the reward of their best example. Two stages share a budget of config.L evaluations:
 
-1. Warmup behaves like best-of-n-sequential: it samples from the task's base prompt until the archive has config.E
-   responses with distinct contexts and rewards, then samples from the prompt of the archive's top config.E responses
-   until the archive holds config.E * config.N valid responses with distinct contexts. The archive is then split into
-   config.N consecutive chunks of config.E to form recent_prompts, sorted ascending by each chunk's best reward.
+1. Warmup samples from the task's base prompt until it holds config.E * config.N valid responses with distinct contexts.
+   Those responses are split into config.N consecutive chunks of config.E to form mixture_prompts, sorted ascending by
+   each chunk's best reward.
 2. BO samples from the config.N prompts mixed by the weights BayesianOptimizer proposes, observes each reward right
-   away, and maintains candidates as the top config.E finite responses (distinct contexts and rewards) since the last
-   promotion. Once candidates has config.E entries and its best reward strictly exceeds max(recent_prompts.values()),
-   it forms a new prompt (evicting the worst in recent_prompts), updates the archive and BO, and clears candidates.
+   away, and maintains historical_data as unpromoted finite responses keyed by their extracted in-context string.
+   Whenever max reward in historical_data strictly exceeds min(mixture_prompts.values()) and
+   select_in_contexts(historical_data) returns config.E entries, it removes those config.E entries from
+   historical_data, forms a new prompt (evicting the worst in mixture_prompts), and updates BO.
 
 Run python trainer/bo-sequential.py --config config/bo-sequential.py with an SGLang server and a tasks server on
 Tailscale.
@@ -28,7 +27,6 @@ from ml_collections import config_flags
 
 from trainer.base import BaseTrainer
 from trainer.bo import BayesianOptimizer
-from trainer.bo import Trainer as BOTrainer
 
 FLAGS = flags.FLAGS
 
@@ -37,21 +35,15 @@ class Trainer(BaseTrainer):
     """The trainer of bo-sequential.
 
     Attributes:
-        recent_prompts: dict of at most config.N prompts to the reward of their best example, ascending
-        archive: list of (response, reward) with finite reward across both stages
         objective_evaluations: int, evaluations so far
         unlogged: list of (response, reward, prompt) since the last log of the responses
     """
-
-    select_in_contexts = BOTrainer.select_in_contexts
 
     def __init__(self, config):
         if config.N < 2 or config.E < 1:
             raise ValueError("N must be at least 2, and E must be positive")
         super().__init__(config)
         self.bo = BayesianOptimizer(config.N, **config.bo)
-        self.recent_prompts: dict[str, float] = {}
-        self.archive: list[tuple[str, float]] = []
         self.objective_evaluations = 0
         self.unlogged = []
 
@@ -62,12 +54,24 @@ class Trainer(BaseTrainer):
         reward = await self.tasks_client.evaluate(response)
         return response, reward
 
-    def add_prompt(self, examples: list[tuple[str, float]]) -> str:
-        """Adds the prompt of the examples, best first, to recent_prompts, keeping the best config.N, and returns it."""
-        prompt = self.task.prompt_with_rewards([response for response, _ in examples], [reward for _, reward in examples])
-        self.recent_prompts[prompt] = examples[0][1]
-        self.recent_prompts = dict(sorted(self.recent_prompts.items(), key=lambda item: item[1])[-self.config.N:])
-        return prompt
+    def select_in_contexts(self, historical_data: dict[str, float]) -> list[tuple[str, float]]:
+        """Selects up to config.E (context, reward) entries with distinct rewards, highest reward first."""
+        selected = []
+        rewards = set()
+        for context, reward in sorted(historical_data.items(), key=lambda item: item[1], reverse=True):
+            if len(selected) >= self.config.E:
+                break
+            if reward in rewards:
+                continue
+            selected.append((context, reward))
+            rewards.add(reward)
+        return selected
+
+    def add_prompt(self, mixture_prompts: dict[str, float], examples: list[tuple[str, float]]) -> dict[str, float]:
+        """Adds the prompt of the examples, best first, to mixture_prompts, keeping the best config.N."""
+        prompt = self.task.prompt_with_rewards(contexts=[context for context, _ in examples], rewards=[reward for _, reward in examples])
+        mixture_prompts[prompt] = examples[0][1]
+        return dict(sorted(mixture_prompts.items(), key=lambda item: item[1])[-self.config.N:])
 
     def log_evaluation(self, response: str, reward: float, prompt: str | None = None, weights: list[float] | None = None):
         """Counts and logs one evaluation of a response to either a prompt or the prompts mixed by the weights."""
@@ -86,42 +90,38 @@ class Trainer(BaseTrainer):
             self.unlogged = []
         print(
             f"[eval {self.objective_evaluations:5d}/{self.config.L}] weights={weights} reward={reward} "
-            f"best={self.log_best_so_far_rewards:8.4f} prompts={len(self.recent_prompts)}/{self.config.N} {self.bo}",
+            f"best={self.log_best_so_far_rewards:8.4f} prompts={len(self.bo.active_prompts)}/{self.config.N} {self.bo}",
             flush=True,
         )
 
-    async def run_warmup(self):
-        """Runs best-of-n-sequential until archive has config.E * config.N valid samples, then splits it into
-        config.N prompts sorted ascending by best reward."""
+    async def run_warmup(self) -> dict[str, float]:
+        """Samples from task.prompt() until collecting config.E * config.N valid samples with distinct contexts, then
+        splits them into config.N prompts sorted ascending by best reward and returns mixture_prompts."""
         E, N = self.config.E, self.config.N
-        seen_contexts = set()
-        while len(self.archive) < E * N and self.objective_evaluations < self.config.L:
-            examples = self.select_in_contexts(self.archive)
-            if len(examples) == E:
-                prompt = self.task.prompt_with_rewards([r for r, _ in examples], [v for _, v in examples])
-            else:
-                prompt = self.task.prompt()
+        prompt = self.task.prompt()
+        samples: dict[str, float] = {}
+        while len(samples) < E * N:
             response, reward = await self.generate_and_evaluate(prompt)
             self.log_evaluation(response, reward, prompt=prompt)
             if not math.isfinite(reward):
                 continue
             context = self.task.extract_in_context(response)
-            if context is not None and context not in seen_contexts:
-                seen_contexts.add(context)
-                self.archive.append((response, reward))
+            if context is not None and context not in samples:
+                samples[context] = reward
 
-        if len(self.archive) == E * N:
-            for i in range(0, E * N, E):
-                chunk = sorted(self.archive[i:i + E], key=lambda item: item[1], reverse=True)
-                self.add_prompt(chunk)
+        mixture_prompts: dict[str, float] = {}
+        items = list(samples.items())
+        for i in range(0, E * N, E):
+            chunk = sorted(items[i:i + E], key=lambda item: item[1], reverse=True)
+            mixture_prompts = self.add_prompt(mixture_prompts, chunk)
+        return mixture_prompts
 
-    async def run_bo(self):
-        """Proposes, generates and evaluates until config.L evaluations, promoting the top config.E candidates
-        whenever their best beats the archive's best."""
-        if len(self.recent_prompts) < self.config.N:
-            return
-        self.bo.set_prompts(list(self.recent_prompts))
-        candidates: list[tuple[str, float]] = []
+    async def run_bo(self, mixture_prompts: dict[str, float]):
+        """Proposes, generates and evaluates until config.L evaluations, rotating the top config.E distinct examples
+        from historical_data into mixture_prompts whenever historical_data's best strictly beats
+        min(mixture_prompts.values())."""
+        self.bo.set_prompts(list(mixture_prompts))
+        historical_data: dict[str, float] = {}
         while self.objective_evaluations < self.config.L:
             weights = self.bo.propose(1)
             response, reward = await self.group_generate_and_evaluate(self.bo.active_prompts, weights[0].tolist())
@@ -129,17 +129,22 @@ class Trainer(BaseTrainer):
             self.log_evaluation(response, reward, weights=weights[0].tolist())
             if not math.isfinite(reward):
                 continue
-            candidates = self.select_in_contexts(candidates + [(response, reward)])
-            if len(candidates) == self.config.E and candidates[0][1] > max(self.recent_prompts.values()):
-                self.archive.extend(candidates)
-                self.add_prompt(candidates)
-                self.bo.set_prompts(list(self.recent_prompts))
-                candidates = []
+            context = self.task.extract_in_context(response)
+            if context is None or context in historical_data:
+                continue
+            historical_data[context] = reward
+            if max(historical_data.values()) > min(mixture_prompts.values()):
+                examples = self.select_in_contexts(historical_data)
+                if len(examples) == self.config.E:
+                    for context, _ in examples:
+                        historical_data.pop(context)
+                    mixture_prompts = self.add_prompt(mixture_prompts, examples)
+                    self.bo.set_prompts(list(mixture_prompts))
 
     async def run(self):
         """Runs the warmup, then BO."""
-        await self.run_warmup()
-        await self.run_bo()
+        mixture_prompts = await self.run_warmup()
+        await self.run_bo(mixture_prompts)
         wandb.finish()
 
 

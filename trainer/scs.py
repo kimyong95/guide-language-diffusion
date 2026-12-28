@@ -51,7 +51,7 @@ class Trainer(BaseTrainer):
             for m in range(M):
                 if dataset:
                     in_contexts = self.select_in_contexts(dataset)
-                    prompts.append(task.prompt_with_rewards([response for response, _ in in_contexts], [reward for _, reward in in_contexts]))
+                    prompts.append(task.prompt_with_rewards(responses=[response for response, _ in in_contexts], rewards=[reward for _, reward in in_contexts]))
                 else:
                     prompts.append(task.prompt())
             responses, rewards = zip(*await asyncio.gather(*map(self.generate_and_evaluate, prompts)))

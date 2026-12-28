@@ -71,7 +71,7 @@ class Trainer(BaseTrainer):
         """Samples from the prompt of archive's best config.E examples until config.L evaluations."""
         while self.objective_evaluations < self.config.L:
             examples = self.select_in_contexts(self.archive)
-            await self.step(self.task.prompt_with_rewards([response for response, _ in examples], [reward for _, reward in examples]))
+            await self.step(self.task.prompt_with_rewards(responses=[response for response, _ in examples], rewards=[reward for _, reward in examples]))
 
     async def run(self):
         """Runs the warmup, then best-of-n."""

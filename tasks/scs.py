@@ -72,22 +72,26 @@ class ScsTask:
         """Returns the prompt for IID sampling and the first SCS generation."""
         return self.PROMPT_TEMPLATE.format(instruction=self.instruction)
 
-    def prompt_with_rewards(self, responses: list[str], rewards: list[float]) -> str:
+    def prompt_with_rewards(self, *, responses: list[str] | None = None, contexts: list[str] | None = None, rewards: list[float]) -> str:
         """Every response's code as a solution of one IN_CONTEXT_PROMPT_TEMPLATE, each by IN_CONTEXT_ITEM_TEMPLATE
         with its metric, reward_sign * reward, numbered from 1 in the given order, as the paper's
         ProblemWithArchive.generate_instruction writes them for SCS's later generations.
 
         Args:
-            responses: list (G) of str, G ≥ 1, each holding code
+            responses: list (G) of str, G ≥ 1, each holding code, or None if contexts is provided
+            contexts: list (G) of str, G ≥ 1, extracted code blocks, or None if responses is provided
             rewards: list (G) of float, each response's evaluate, finite
 
         Returns:
             str
         """
+        assert (responses is None) != (contexts is None), "Exactly one of responses or contexts must be provided"
+        if contexts is None:
+            contexts = [self.extract_in_context(response) for response in responses]
         metric_name = self.problem.config["metric_name"]
         in_contexts = []
-        for i, (reward, response) in enumerate(zip(rewards, responses), 1):
-            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=self.reward_sign * reward, code=self.extract_in_context(response)))
+        for i, (reward, context) in enumerate(zip(rewards, contexts), 1):
+            in_contexts.append(self.IN_CONTEXT_ITEM_TEMPLATE.format(index=i, metric_name=metric_name, metric=self.reward_sign * reward, code=context))
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))  # The paper leaves two blank lines between solutions.
 
     def extract_in_context(self, response: str) -> str | None:
