@@ -3,6 +3,8 @@ import importlib
 import inspect
 import math
 import re
+import subprocess
+import sys
 import textwrap
 
 from baselines.problems.problem_utils import PROBLEMS_DIR, ProblemConfig
@@ -17,9 +19,9 @@ class ScsTask:
     seed program.
 
     A response's code is its last Python block. The problem's evaluator runs the code's function in a fresh subprocess
-    killed after MAX_EXECUTION_TIME, concurrency at a time, and validates what it returns. The metric is the
-    problem's config's conf_metric_name; the reward is reward_sign * metric, so a higher reward is better whether the
-    problem maximises or minimises its metric.
+    killed after MAX_EXECUTION_TIME, concurrency at a time, and validates what it returns, all within
+    MAX_EVALUATION_TIME. The metric is the problem's config's conf_metric_name; the reward is reward_sign * metric, so a
+    higher reward is better whether the problem maximises or minimises its metric.
 
     Attributes:
         concurrency: int, codes evaluated at once
@@ -31,6 +33,7 @@ class ScsTask:
 
     PROBLEM_NAME = None  # The problem's directory under PROBLEMS_DIR, e.g. "short/geometry/pack_circ26".
     MAX_EXECUTION_TIME = 60.0
+    MAX_EVALUATION_TIME = 300.0
     CODE_BLOCK = re.compile(r"```python\n?(.*?)```", re.DOTALL)
     PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
@@ -100,10 +103,23 @@ class ScsTask:
         return (textwrap.dedent(codes[-1]).strip() or None) if codes else None
 
     def evaluate_one(self, code: str | None) -> float:
-        """reward_sign * the metric of what the code's function returns; -inf without code, when the evaluator rejects
-        it or when the metric is not finite."""
+        """The code's compute_reward, run by this file in a subprocess killed after MAX_EVALUATION_TIME; -inf without code
+        or when the subprocess fails."""
         if not code:
             return -math.inf
+        try:
+            process = subprocess.run(
+                [sys.executable, __file__, type(self).__name__],
+                input=code.encode(), capture_output=True, check=True, timeout=self.MAX_EVALUATION_TIME,
+            )
+            return float(process.stdout.splitlines()[-1])
+        except Exception as exception:
+            print(f"{type(self).__name__}.evaluate_one failed: {exception!r}", file=sys.stderr)
+            return -math.inf
+
+    def compute_reward(self, code: str) -> float:
+        """reward_sign * the metric of what the code's function returns; -inf when the evaluator rejects it or when the
+        metric is not finite."""
         result = self.evaluator.evaluate_algorithm(code, self.problem)
         reward = self.reward_sign * result.metrics[self.problem.config["conf_metric_name"]]
         return reward if result.success and math.isfinite(reward) else -math.inf
@@ -178,3 +194,7 @@ class MaxMinDistanceRatio(ScsTask):
     """16 points in R² for the smallest squared ratio between maximum and minimum pairwise distances."""
 
     PROBLEM_NAME = "short/geometry/maxmin_dist_ratio"
+
+
+if __name__ == "__main__":
+    print(globals()[sys.argv[1]](concurrency=1).compute_reward(sys.stdin.buffer.read().decode()))
