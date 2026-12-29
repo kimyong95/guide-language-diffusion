@@ -89,7 +89,7 @@ class Docking:
 
         Args:
             responses: list (G) of str, G ≥ 1, each holding a code block, or None if contexts is provided
-            contexts: list (G) of str, G ≥ 1, extracted canonical SMILES strings, or None if responses is provided
+            contexts: list (G) of str, G ≥ 1, extracted SMILES strings, or None if responses is provided
             rewards: list (G) of float, each response's evaluate, finite
 
         Returns:
@@ -104,32 +104,24 @@ class Docking:
         return self.IN_CONTEXT_PROMPT_TEMPLATE.format(instruction=self.prompt(), item="\n\n\n".join(in_contexts))
 
     def extract_in_context(self, response: str) -> str | None:
-        """Returns canonical SMILES from the last code block, or None for missing or invalid molecules.
+        """Returns the last SMILES code block stripped, or None without one."""
+        blocks = self.MOLECULE_BLOCK.findall(response)
+        return (blocks[-1].strip() or None) if blocks else None
+
+    @classmethod
+    def evaluate_one(cls, molecule: str | None) -> float:
+        """Returns negated best-pose affinity, or -inf when a molecule cannot be prepared or docked.
 
         A SMILES is ASCII, and RDKit's parser logs a byte-sliced window of its input that splits any multi-byte
         character, raising SystemError out of the logger, so a non-ASCII block is rejected before parsing.
         """
-        blocks = self.MOLECULE_BLOCK.findall(response)
-        if not blocks:
-            return None
-        smiles = blocks[-1].strip()
-        if not smiles.isascii():
-            return None
-        try:
-            molecule = self.Chem.MolFromSmiles(smiles)
-            if molecule is None or molecule.GetNumAtoms() == 0:
-                return None
-            return self.Chem.MolToSmiles(molecule)
-        except ValueError:
-            return None
-
-    @classmethod
-    def evaluate_one(cls, molecule: str | None) -> float:
-        """Returns negated best-pose affinity, or -inf when a molecule cannot be prepared or docked."""
-        if not molecule:
+        if not molecule or not molecule.isascii():
             return -math.inf
         try:
             mol = cls.Chem.MolFromSmiles(molecule)
+            if mol is None or mol.GetNumAtoms() == 0:
+                return -math.inf
+            mol = cls.Chem.MolFromSmiles(cls.Chem.MolToSmiles(mol))
             if mol is None or mol.GetNumAtoms() == 0 or len(cls.Chem.GetMolFrags(mol)) != 1:
                 return -math.inf
             conformer = cls.Chem.AddHs(mol)
