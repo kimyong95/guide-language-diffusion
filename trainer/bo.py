@@ -1,21 +1,22 @@
 """Searches for higher rewards by mixing the prompts of the latest steps.
 
-Every step samples config.M = config.B * config.K responses, builds one prompt from the step's top config.E examples
-with distinct contexts and rewards, and keeps the config.N most recent distinct prompts (starting with an empty pool).
-While accumulating fewer than config.N prompts, a step runs a best-of-n warmup step under the client's default sampling
-params—using the task's base prompt before any finite response has been seen, otherwise repeating the prompt built from
-the dataset's top 1 to config.E valid examples, keeping the previous finite dataset when a step has no finite
-responses—always enrolling each new distinct prompt (sorted ascending by best reward, without recording those
-stochastic samples in the BO GPs). Once there are config.N prompts, each outer step implements bo.md: it hot-swaps
-prompts while retaining overlapping observations in a union weight space, then runs config.K BO updates of batch size
-config.B optimizing mixing weights w directly on the constraint ball B = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using
-BoTorch's SingleTaskGP (reward-GP, exact MLL) and SingleTaskVariationalGP with BernoulliLikelihood (probit validity-GP,
-variational ELBO) sharing isotropic RBF kernels with BoTorch's dimension-scaled LogNormal lengthscale prior,
-Standardize(m=1) outcome normalization (routing lower outliers to invalid via MAD with MeanAD fallback), and
-Soft-weighted Thompson Sampling via draw_matheron_paths, or log NEI + log P(valid | w) maximization when config.B is 1
-(drawing random weights on B for the first BO batch), greedily decoding each batch (temperature = 0.0, no penalties)
-from the product of the prompts' distributions weighted by w, and enrolls a new prompt (evicting the
-lowest-reward/oldest) only when its best example's reward strictly improves over the current pool's max.
+Runs two sequential stages:
+1. Best-of-n stage: starting with an empty pool, each step samples config.M = config.B * config.K responses under the
+   client's default sampling params—using the task's base prompt before any finite response has been seen, otherwise
+   repeating the prompt built from the dataset's top 1 to config.E valid examples with distinct contexts and rewards,
+   keeping the previous finite dataset when a step has no finite responses—and enrolls each new distinct prompt in
+   recent_prompts until len(recent_prompts) == config.N (without recording those stochastic samples in the BO GPs),
+   then sorts recent_prompts ascending by best reward.
+2. BO stage: for the remaining steps up to config.L, each outer step implements bo.md over recent_prompts: it hot-swaps
+   prompts while retaining overlapping observations in a union weight space, runs config.K BO updates of batch size
+   config.B optimizing mixing weights w directly on the constraint ball B = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using
+   BoTorch's SingleTaskGP (reward-GP, exact MLL) and SingleTaskVariationalGP with BernoulliLikelihood (probit
+   validity-GP, variational ELBO) sharing isotropic RBF kernels with BoTorch's dimension-scaled LogNormal lengthscale
+   prior, Standardize(m=1) outcome normalization (routing lower outliers to invalid via MAD with MeanAD fallback), and
+   Soft-weighted Thompson Sampling via draw_matheron_paths, or log NEI + log P(valid | w) maximization when config.B is
+   1 (drawing random weights on B for the first BO batch), greedily decoding each batch (temperature = 0.0, no
+   penalties) from the product of the prompts' distributions weighted by w, and enrolls a new distinct prompt (evicting
+   the lowest-reward/oldest) only when its best example's reward strictly improves over the current pool's max.
 
 Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server on Tailscale.
 """
@@ -352,45 +353,60 @@ class Trainer(BaseTrainer):
             step_rewards.extend(rewards)
         return responses, step_rewards
 
+    def log_step(self, l: int, responses, rewards, prompts: list[str | None], bo: BayesianOptimizer):
+        """Logs one step's rewards and responses to W&B and prints a summary line."""
+        L, M = self.config.L, self.config.M
+        objective_evaluations = (l + 1) * M
+        rewards_tensor = torch.tensor(rewards, dtype=torch.float64)
+        rewards_finite = rewards_tensor[rewards_tensor.isfinite()]
+        batch_best = rewards_finite.max().item() if len(rewards_finite) else -math.inf
+        extra = {"step": l, "bo-history": len(bo.obs_rewards)}
+        self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards_tensor, extra=extra)
+        self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards_tensor, responses=responses, prompts=prompts)
+        print(
+            f"[step {l + 1:3d}/{L} | eval {objective_evaluations:5d}/{L * M}] "
+            f"batch_best={batch_best:8.4f} best={self.log_best_so_far_rewards:8.4f} "
+            f"finite={len(rewards_finite):3d}/{M} {bo}",
+            flush=True,
+        )
+
     async def run(self):
-        """Runs best-of-n warmup steps (starting with an empty pool), always enrolling each distinct prompt sorted
-        ascending by best reward while len(recent_prompts) < N. Once N prompts are enrolled, runs BO over the N active
-        prompts, enrolling a new prompt (evicting the lowest-reward/oldest) only when its best example's reward strictly
-        improves over the current pool's max."""
+        """Runs a best-of-n stage until N distinct prompts are collected in recent_prompts, followed by the BO stage
+        mixing recent_prompts across the remaining steps."""
         task, L, M, N = self.task, self.config.L, self.config.M, self.config.N
-        recent_prompts: dict[str, float] = {}
-        dataset: list[tuple[str, float]] = []
         bo = BayesianOptimizer(N, **self.config.bo)
 
-        for l in range(L):
-            active_prompts = list(recent_prompts)
-            if len(active_prompts) >= N:
-                responses, rewards = await self.run_bo_step(l, bo, active_prompts)
-                prompts = [None] * M
-            else:
-                prompts, responses, rewards = await self.run_best_of_n_step(dataset)
-
+        # 1. Best-of-N stage: collect N distinct prompts into recent_prompts.
+        recent_prompts: dict[str, float] = {}
+        dataset: list[tuple[str, float]] = []
+        l = 0
+        while len(recent_prompts) < N and l < L:
+            prompts, responses, rewards = await self.run_best_of_n_step(dataset)
             step_dataset = [(response, reward) for response, reward in zip(responses, rewards) if math.isfinite(reward)]
             dataset = step_dataset or dataset
             examples = self.select_in_contexts(step_dataset)
-            if examples and (len(recent_prompts) < N or examples[0][1] > max(recent_prompts.values())):
-                prompt = task.prompt_with_rewards(responses=[response for response, _ in examples], rewards=[reward for _, reward in examples])
+            if examples:
+                prompt = task.prompt_with_rewards(responses=[response for response, _ in examples],rewards=[reward for _, reward in examples],)
+                if prompt not in recent_prompts:
+                    recent_prompts[prompt] = examples[0][1]
+            self.log_step(l, responses, rewards, prompts, bo)
+            l += 1
+        recent_prompts = dict(sorted(recent_prompts.items(), key=lambda item: item[1]))
+
+        # 2. BO stage: optimize mixing weights over recent_prompts, hot-swapping on strict improvements.
+        for l in range(l, L):
+            responses, rewards = await self.run_bo_step(l, bo, list(recent_prompts))
+            step_dataset = [(response, reward) for response, reward in zip(responses, rewards) if math.isfinite(reward)]
+            examples = self.select_in_contexts(step_dataset)
+            if examples and examples[0][1] > max(recent_prompts.values()):
+                prompt = task.prompt_with_rewards(
+                    responses=[response for response, _ in examples],
+                    rewards=[reward for _, reward in examples],
+                )
                 if prompt not in recent_prompts:
                     recent_prompts[prompt] = examples[0][1]
                     recent_prompts = dict(sorted(recent_prompts.items(), key=lambda item: item[1])[-N:])
-
-            objective_evaluations = (l + 1) * M
-            rewards_tensor = torch.tensor(rewards, dtype=torch.float64)
-            extra = {"step": l, "bo-history": len(bo.obs_rewards)}
-            self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards_tensor, extra=extra)
-            self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards_tensor, responses=responses, prompts=prompts)
-
-            print(
-                f"[step {l + 1:3d}/{L} | eval {objective_evaluations:5d}/{L * M}] "
-                f"batch_best={max((reward for _, reward in step_dataset), default=-math.inf):8.4f} best={self.log_best_so_far_rewards:8.4f} "
-                f"finite={len(step_dataset):3d}/{M} {bo}",
-                flush=True,
-            )
+            self.log_step(l, responses, rewards, [None] * M, bo)
 
         wandb.finish()
 
