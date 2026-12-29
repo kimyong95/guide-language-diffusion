@@ -6,6 +6,7 @@ def get_config():
 
     config.seed = 0
     config.run_name = "bo"
+    config.continue_from_run = ""
     config.task = ml_collections.ConfigDict()
     config.task.name = "nonlinear-oscillator-2"
 

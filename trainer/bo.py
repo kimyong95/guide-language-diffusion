@@ -4,9 +4,10 @@ Runs two sequential stages:
 1. Best-of-n stage: starting with an empty pool, each step samples config.M = config.B * config.K responses under the
    client's default sampling params—using the task's base prompt before any finite response has been seen, otherwise
    repeating the prompt built from the dataset's top 1 to config.E valid examples with distinct contexts and rewards,
-   keeping the previous finite dataset when a step has no finite responses—and enrolls each new distinct prompt in
-   recent_prompts until len(recent_prompts) == config.N (without recording those stochastic samples in the BO GPs),
-   then sorts recent_prompts ascending by best reward.
+   keeping the previous finite dataset when a step has no finite responses—or loads each step's logged responses and
+   rewards from config.continue_from_run when set, and enrolls each new distinct prompt in recent_prompts until
+   len(recent_prompts) == config.N (without recording those stochastic samples in the BO GPs), then sorts recent_prompts
+   ascending by best reward.
 2. BO stage: for the remaining steps up to config.L, each outer step implements bo.md over recent_prompts: it hot-swaps
    prompts while retaining overlapping observations in a union weight space, runs config.K BO updates of batch size
    config.B optimizing mixing weights w directly on the constraint ball B = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using
@@ -22,8 +23,10 @@ Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks
 """
 
 import asyncio
+import json
 import math
 import sys
+import tempfile
 
 import torch
 import torch.nn.functional as F
@@ -329,6 +332,18 @@ class Trainer(BaseTrainer):
         responses, rewards = zip(*await asyncio.gather(*map(self.generate_and_evaluate, prompts)))
         return prompts, responses, rewards
 
+    def load_best_of_n_step(self, l: int) -> tuple[list[str], tuple[str, ...], tuple[float, ...]]:
+        """Loads step l's logged prompts, responses, and rewards from config.continue_from_run."""
+        run_id = self.config.continue_from_run
+        artifact = wandb.Api().artifact(f"{wandb.run.entity}/{wandb.run.project}/run-{run_id}-incr-responses:v{l}")
+        prefix = "None-" if l == 0 else f"{l}-"
+        [entry] = [f for f in artifact.files() if f.name.startswith(prefix)]
+        with tempfile.TemporaryDirectory() as tmp_dir, entry.download(root=tmp_dir) as fp:
+            rows = sorted(json.load(fp)["data"], key=lambda row: row[0])
+        _, prompts, responses, rewards, _ = zip(*rows)
+        rewards = tuple(-math.inf if r is None else float(r) for r in rewards)
+        return list(prompts), responses, rewards
+
     async def run_bo_step(self, l: int, bo: BayesianOptimizer, prompts: list[str]) -> tuple[list[str], list[float]]:
         """Hot-swaps prompts if changed, then runs K BO updates of batch size B before returning all M results.
 
@@ -371,8 +386,8 @@ class Trainer(BaseTrainer):
         )
 
     async def run(self):
-        """Runs a best-of-n stage until N distinct prompts are collected in recent_prompts, followed by the BO stage
-        mixing recent_prompts across the remaining steps."""
+        """Runs a best-of-n stage (loaded from config.continue_from_run when set) until N distinct prompts are collected
+        in recent_prompts, followed by the BO stage mixing recent_prompts across the remaining steps."""
         task, L, M, N = self.task, self.config.L, self.config.M, self.config.N
         bo = BayesianOptimizer(N, **self.config.bo)
 
@@ -381,7 +396,10 @@ class Trainer(BaseTrainer):
         dataset: list[tuple[str, float]] = []
         l = 0
         while len(recent_prompts) < N and l < L:
-            prompts, responses, rewards = await self.run_best_of_n_step(dataset)
+            if self.config.continue_from_run:
+                prompts, responses, rewards = self.load_best_of_n_step(l)
+            else:
+                prompts, responses, rewards = await self.run_best_of_n_step(dataset)
             step_dataset = [(response, reward) for response, reward in zip(responses, rewards) if math.isfinite(reward)]
             dataset = step_dataset or dataset
             examples = self.select_in_contexts(step_dataset)
