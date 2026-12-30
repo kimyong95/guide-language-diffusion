@@ -32,26 +32,43 @@ SAMPLING_PARAMS = {
     },
 }
 
+RAW_SAMPLING_PARAMS = {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": -1,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
+
 
 class SGLangClient(TailscaleClient):
     """Generates responses on the SGLang servers, one request per prompt or per group of prompts.
 
-    generate and group_generate sample under sampling_params, by default the model's SAMPLING_PARAMS
-    of the mode enable_thinking picks.
+    generate and group_generate sample under sampling_params: when sampling is "default", the model's
+    SAMPLING_PARAMS of the mode enable_thinking picks; when sampling is "raw", RAW_SAMPLING_PARAMS.
     """
 
     tag = "tag:sglang-server"
 
     def __init__(
         self, name="qwen4-35b-a3b", *, max_new_tokens=8192,
-        enable_thinking=False, reasoning_effort="low", timeout=3600, sampling_params=None,
+        enable_thinking=False, reasoning_effort="low", sampling="default",
+        timeout=3600, sampling_params=None,
     ):
         super().__init__(timeout)
         self.model_name = name
         self.max_new_tokens = max_new_tokens
         self.enable_thinking = enable_thinking
         self.reasoning_effort = reasoning_effort
-        self.sampling_params = sampling_params or SAMPLING_PARAMS[name]["thinking" if enable_thinking else "instruct"]
+        if sampling_params is not None:
+            self.sampling_params = sampling_params
+        elif sampling == "default":
+            self.sampling_params = SAMPLING_PARAMS[name]["thinking" if enable_thinking else "instruct"]
+        elif sampling == "raw":
+            self.sampling_params = RAW_SAMPLING_PARAMS
+        else:
+            raise ValueError(f"Unknown sampling={sampling!r}; expected 'default' or 'raw'")
 
     async def get_workload(self, url: str) -> int | None:
         """Returns the queued request count, or None if the server serves another model."""
@@ -119,10 +136,12 @@ async def main():
     parser.add_argument("--max-new-tokens", type=int, default=8192)
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--reasoning-effort", default="low")
+    parser.add_argument("--sampling", choices=("default", "raw"), default="default")
     args = parser.parse_args()
     client = SGLangClient(
         args.model, max_new_tokens=args.max_new_tokens,
         enable_thinking=args.enable_thinking, reasoning_effort=args.reasoning_effort,
+        sampling=args.sampling,
     )
     for response in await asyncio.gather(*map(client.generate, args.prompt)):
         print(response)
