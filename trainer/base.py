@@ -49,9 +49,9 @@ class BaseTrainer:
         """Sets up the shared SGLang client."""
         self.client = SGLangClient(**self.config.model.to_dict())
 
-    async def generate_and_evaluate(self, prompt: str) -> tuple[str, float]:
+    async def generate_and_evaluate(self, prompt: str, system_prompt: str | None = None) -> tuple[str, float]:
         """Returns one response to the prompt and its reward."""
-        response = await self.client.generate(prompt)
+        response = await self.client.generate(prompt, system_prompt=system_prompt)
         reward = await self.tasks_client.evaluate(response)
         return response, reward
 
