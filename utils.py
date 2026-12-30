@@ -144,7 +144,7 @@ def func_cache(max_size: int = 1024):
     return decorator
 
 
-def retry(exceptions, attempts: int = 10, delay: float = 30.0):
+def retry(exceptions, attempts: int = 1000, delay: float = 60.0):
     """A decorator to call an async function again when it raises one of exceptions, raising the last attempt's.
 
     Args:

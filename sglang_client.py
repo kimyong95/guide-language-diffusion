@@ -32,43 +32,24 @@ SAMPLING_PARAMS = {
     },
 }
 
-RAW_SAMPLING_PARAMS = {
-    "temperature": 1.0,
-    "top_p": 1.0,
-    "top_k": -1,
-    "min_p": 0.0,
-    "presence_penalty": 0.0,
-    "repetition_penalty": 1.0,
-}
-
-
 class SGLangClient(TailscaleClient):
     """Generates responses on the SGLang servers, one request per prompt or per group of prompts.
 
-    generate and group_generate sample under sampling_params: when sampling is "default", the model's
-    SAMPLING_PARAMS of the mode enable_thinking picks; when sampling is "raw", RAW_SAMPLING_PARAMS.
+    generate and group_generate sample under the model's SAMPLING_PARAMS of the mode enable_thinking picks.
     """
 
     tag = "tag:sglang-server"
 
     def __init__(
         self, name="qwen4-35b-a3b", *, max_new_tokens=8192,
-        enable_thinking=False, reasoning_effort="low", sampling="default",
-        timeout=3600, sampling_params=None,
+        enable_thinking=False, reasoning_effort="low", timeout=3600,
     ):
         super().__init__(timeout)
         self.model_name = name
         self.max_new_tokens = max_new_tokens
         self.enable_thinking = enable_thinking
         self.reasoning_effort = reasoning_effort
-        if sampling_params is not None:
-            self.sampling_params = sampling_params
-        elif sampling == "default":
-            self.sampling_params = SAMPLING_PARAMS[name]["thinking" if enable_thinking else "instruct"]
-        elif sampling == "raw":
-            self.sampling_params = RAW_SAMPLING_PARAMS
-        else:
-            raise ValueError(f"Unknown sampling={sampling!r}; expected 'default' or 'raw'")
+        self.sampling_params = SAMPLING_PARAMS[name]["thinking" if enable_thinking else "instruct"]
 
     async def get_workload(self, url: str) -> int | None:
         """Returns the queued request count, or None if the server serves another model."""
@@ -78,7 +59,7 @@ class SGLangClient(TailscaleClient):
         ranks = (await self.get(f"{url}/v1/loads?include=core")).json()["loads"]
         return sum(rank["num_waiting_reqs"] for rank in ranks) if ranks else None
 
-    async def complete(self, path: str, data: dict, sampling_params: dict | None, workload: int = 1) -> str:
+    async def complete(self, path: str, data: dict, workload: int = 1) -> str:
         """Returns the response to one request for a chat completion or group completion."""
         chat_template_kwargs = {"enable_thinking": self.enable_thinking}
         # Qwen4 rejects a reasoning_effort when thinking is disabled.
@@ -90,16 +71,15 @@ class SGLangClient(TailscaleClient):
             "chat_template_kwargs": chat_template_kwargs,
             **data,
             **self.sampling_params,
-            **(sampling_params or {}),
         }, workload)
         return completion["choices"][0]["message"]["content"] or ""
 
-    async def generate(self, prompt: str, sampling_params: dict | None = None) -> str:
+    async def generate(self, prompt: str, *, system_prompt: str | None = None) -> str:
         """Samples one response to a prompt.
 
         Args:
             prompt: The user message.
-            sampling_params: SGLang sampling parameters overriding the client's, e.g. {"temperature": 0.0}.
+            system_prompt: Optional system message prepended before the user message.
 
         Returns:
             The response, including thinking when enabled.
@@ -107,17 +87,22 @@ class SGLangClient(TailscaleClient):
         Raises:
             RuntimeError: No server is ready, or the request failed.
         """
-        data = {"messages": [{"role": "user", "content": prompt}], "separate_reasoning": False}
-        return await self.complete("v1/chat/completions", data, sampling_params)
+        messages = [{"role": "user", "content": prompt}]
+        if system_prompt is not None:
+            messages.insert(0, {"role": "system", "content": system_prompt})
+        data = {"messages": messages, "separate_reasoning": False}
+        return await self.complete("v1/chat/completions", data)
 
-    async def group_generate(self, prompts: list[str], weights: list[float], sampling_params: dict | None = None) -> str:
-        """Generates one response to a group of prompts, each token sampled under sampling_params from the product of
-        the group's distributions Π_k p_k^w_k.
+    async def group_generate(
+        self, prompts: list[str], weights: list[float], *, system_prompts: list[str | None] | None = None,
+    ) -> str:
+        """Generates one response to a group of prompts, each token sampled from the product of the group's
+        distributions Π_k p_k^w_k.
 
         Args:
             prompts: The group's user messages.
             weights: The group's weights w_k, one per prompt.
-            sampling_params: SGLang sampling parameters overriding the client's, e.g. {"temperature": 0.0}.
+            system_prompts: Optional system message per prompt, prepended before its user message when not None.
 
         Returns:
             The response, including thinking when enabled.
@@ -125,8 +110,17 @@ class SGLangClient(TailscaleClient):
         Raises:
             RuntimeError: No server is ready, or the request failed.
         """
-        data = {"messages": [[{"role": "user", "content": prompt}] for prompt in prompts], "weights": weights}
-        return await self.complete("v1/chat/group_completions", data, sampling_params, workload=len(prompts))
+        if system_prompts is None:
+            messages = [[{"role": "user", "content": prompt}] for prompt in prompts]
+        else:
+            messages = [
+                [{"role": "user", "content": prompt}]
+                if system_prompt is None
+                else [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
+                for prompt, system_prompt in zip(prompts, system_prompts, strict=True)
+            ]
+        data = {"messages": messages, "weights": weights}
+        return await self.complete("v1/chat/group_completions", data, workload=len(prompts))
 
 
 async def main():
@@ -136,12 +130,10 @@ async def main():
     parser.add_argument("--max-new-tokens", type=int, default=8192)
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--reasoning-effort", default="low")
-    parser.add_argument("--sampling", choices=("default", "raw"), default="default")
     args = parser.parse_args()
     client = SGLangClient(
         args.model, max_new_tokens=args.max_new_tokens,
         enable_thinking=args.enable_thinking, reasoning_effort=args.reasoning_effort,
-        sampling=args.sampling,
     )
     for response in await asyncio.gather(*map(client.generate, args.prompt)):
         print(response)
