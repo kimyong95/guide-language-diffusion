@@ -78,7 +78,7 @@ class AnalogueCircuit:
     PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
 
-        Explain your design, then write your solution in a Python code block.
+        Write your solution in a Python code block.
     """)
     IN_CONTEXT_PROMPT_TEMPLATE = inspect.cleandoc("""
         {instruction}
