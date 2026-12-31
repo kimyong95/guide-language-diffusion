@@ -2,9 +2,9 @@
 
 Every one of config.L outer steps samples config.M responses: before any finite response has been seen, it samples
 task.prompt() without system prompts (and without recording those samples in the BO GPs); once a finite response has
-been seen, it builds prompt_with_rewards via trainer.scs.Trainer.select_in_contexts using config.in_contexts_selection
-("best" or "random", up to config.E valid examples per prompt; keeping the previous finite dataset when a step has no
-finite responses) and pairs them with the N = len(config.system_prompts) strategy system prompts. Over config.K inner BO updates of batch size config.B, it
+been seen, it builds prompt_with_rewards from the historical top 1 to config.E valid responses with distinct contexts
+and rewards accumulated across all previous outer steps via trainer.scs.Trainer.select_best_in_contexts, and pairs it
+with the N = len(config.system_prompts) strategy system prompts. Over config.K inner BO updates of batch size config.B, it
 optimizes mixing weights w directly on the constraint ball B_N = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using BoTorch's
 SingleTaskGP (reward-GP with fixed RBF lengthscale ell and fixed standardized noise std sigma, no MLL training) and
 SingleTaskVariationalGP with BernoulliLikelihood (probit validity-GP with fixed RBF lengthscale ell, variational ELBO),
@@ -256,8 +256,6 @@ class BayesianOptimizer:
 class Trainer(BaseTrainer):
 
     def __init__(self, config):
-        if config.in_contexts_selection not in ("random", "best"):
-            raise ValueError(f"Unknown in_contexts_selection={config.in_contexts_selection!r}; expected 'random' or 'best'")
         if len(config.system_prompts) < 2 or config.B < 1 or config.K < 1 or config.E < 1:
             raise ValueError("system_prompts must have at least 2 entries, and B, K and E must be positive")
         super().__init__(config)
@@ -307,31 +305,29 @@ class Trainer(BaseTrainer):
 
     async def run(self):
         """Runs config.L outer steps: task.prompt() without system prompts while dataset is empty, then BO over
-        config.system_prompts paired with prompt_with_rewards selected by config.in_contexts_selection."""
+        config.system_prompts paired with prompt_with_rewards from the historical top-E distinct finite responses."""
         task, L, M, E = self.task, self.config.L, self.config.M, self.config.E
-        mode = self.config.in_contexts_selection
         system_prompts = list(self.config.system_prompts)
         N = len(system_prompts)
         bo = BayesianOptimizer(N, **self.config.bo)
         dataset: list[tuple[str, float]] = []
         for l in range(L):
             if dataset:
-                all_in_contexts = SCSTrainer.select_in_contexts(dataset, task, N, E, mode)
-                prompts = [
-                    task.prompt_with_rewards(
-                        responses=[response for response, _ in in_contexts],
-                        rewards=[reward for _, reward in in_contexts],
-                    )
-                    for in_contexts in all_in_contexts
-                ]
-                responses, rewards = await self.run_bo_step(l, bo, prompts, system_prompts)
-                logged_prompts = [prompts[0] if len(set(prompts)) == 1 else None] * M
+                [in_contexts] = SCSTrainer.select_best_in_contexts(dataset, task, 1, E)
+                prompt = task.prompt_with_rewards(
+                    responses=[response for response, _ in in_contexts],
+                    rewards=[reward for _, reward in in_contexts],
+                )
+                responses, rewards = await self.run_bo_step(l, bo, [prompt] * N, system_prompts)
             else:
                 prompt = task.prompt()
                 responses, rewards = zip(*await asyncio.gather(*map(self.generate_and_evaluate, [prompt] * M)))
-                logged_prompts = [prompt] * M
-            dataset = [(response, reward) for response, reward in zip(responses, rewards, strict=True) if math.isfinite(reward)] or dataset
-            self.log_step(l, responses, rewards, logged_prompts, bo)
+            dataset.extend(
+                (response, reward)
+                for response, reward in zip(responses, rewards, strict=True)
+                if math.isfinite(reward)
+            )
+            self.log_step(l, responses, rewards, [prompt] * M, bo)
 
         wandb.finish()
 

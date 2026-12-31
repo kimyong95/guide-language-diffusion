@@ -74,21 +74,6 @@ class Trainer(BaseTrainer):
             rewards.add(reward)
         return [list(in_contexts) for _ in range(N)]
 
-    @staticmethod
-    def select_in_contexts(
-        dataset: list[tuple[str, float]],
-        task,
-        N: int,
-        E: int,
-        mode: str,
-    ) -> list[list[tuple[str, float]]]:
-        """Selects N groups of up to E in-context (response, reward) pairs from a non-empty finite dataset."""
-        if mode == "random":
-            return Trainer.select_random_in_contexts(dataset, N, E)
-        if mode == "best":
-            return Trainer.select_best_in_contexts(dataset, task, N, E)
-        raise ValueError(f"Unknown mode={mode!r}; expected 'random' or 'best'")
-
     async def run(self):
         """Runs config.L steps of sampling config.M responses conditioned on the dataset, evaluating them and replacing
         the dataset."""
@@ -102,7 +87,10 @@ class Trainer(BaseTrainer):
         dataset = []
         for l in range(L):
             if dataset:
-                all_in_contexts = self.select_in_contexts(dataset, task, M, E, mode)
+                if mode == "random":
+                    all_in_contexts = self.select_random_in_contexts(dataset, M, E)
+                elif mode == "best":
+                    all_in_contexts = self.select_best_in_contexts(dataset, task, M, E)
                 prompts = [
                     task.prompt_with_rewards(
                         responses=[response for response, _ in in_contexts],
