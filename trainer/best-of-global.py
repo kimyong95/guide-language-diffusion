@@ -1,17 +1,17 @@
-"""Searches config.task.name's programs toward a higher reward by conditioning on the historical top-E distinct
+"""Searches config.task.name's programs toward a higher reward by conditioning on the global top-E distinct
 valid responses accumulated across all previous steps, with config.model.name inside SGLang, no training.
 
 The dataset accumulates every response of finite reward seen across all previous steps, empty at first.
 Every one of config.L steps samples config.M responses under the client's SAMPLING_PARAMS, all M at once,
 and evaluates each once: each to the task's prompt (without a system prompt) while the dataset is empty, otherwise to
-prompt_with_rewards built from the historical top 1 to config.E finite responses with distinct contexts and rewards via
+prompt_with_rewards built from the global top 1 to config.E finite responses with distinct contexts and rewards via
 trainer.scs.Trainer.select_best_in_contexts. On prompt_with_rewards steps, when config.system_prompts is set to N
 system prompts, config.M samples are split equally across them (M // N samples per system prompt); when it is None, all
 config.M samples are generated without a system prompt.
 
 Each step logs every reward and response to wandb, -inf and "" included.
 
-Run python trainer/best-of-n.py --config config/best-of-n.py with an SGLang server and a tasks server on Tailscale.
+Run python trainer/best-of-global.py --config config/best-of-global.py with an SGLang server and a tasks server on Tailscale.
 """
 
 import asyncio
@@ -37,7 +37,7 @@ class Trainer(BaseTrainer):
         super().__init__(config)
 
     async def run(self):
-        """Runs config.L steps conditioning each step on the historical top-E distinct finite responses."""
+        """Runs config.L steps conditioning each step on the global top-E distinct finite responses."""
         task, L, M, E = self.task, self.config.L, self.config.M, self.config.E
         if self.config.system_prompts is None:
             system_prompts = [None] * M
@@ -81,7 +81,7 @@ class Trainer(BaseTrainer):
 
 
 if __name__ == "__main__":
-    config_flags.DEFINE_config_file("config", "config/best-of-n.py", "Historical top-E best-of-n configuration.")
+    config_flags.DEFINE_config_file("config", "config/best-of-global.py", "Global top-E best-of-global configuration.")
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)
     asyncio.run(trainer.run())

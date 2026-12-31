@@ -5,13 +5,13 @@ def get_config():
     config = ml_collections.ConfigDict()
 
     config.seed = 0
-    config.run_name = "best-of-n"
+    config.run_name = "best-of-global"
     config.task = ml_collections.ConfigDict()
     config.task.name = "circle-packing"
 
     config.L = 100  # number of steps
     config.M = 10   # number of new samples per step
-    config.E = 3    # number of historical top distinct in-context examples
+    config.E = 3    # number of global top distinct in-context examples
     config.system_prompts = ml_collections.FieldReference([
         "Keep the core structure of the best example solution and make minor modifications, such as fine-tuning constants, parameters, or local details, to achieve a better result.",
         "Propose a new approach rather than incremental modifications to the example solutions, exploring a fundamentally novel formulation, mechanism, or structure.",

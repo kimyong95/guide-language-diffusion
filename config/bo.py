@@ -10,10 +10,11 @@ def get_config():
     config.task.name = "nonlinear-oscillator-2"
 
     config.L = 100  # total number of outer steps
-    config.E = 3    # number of historical top distinct in-context examples per prompt
+    config.E = 3    # number of top distinct in-context examples per prompt
     config.B = 10   # samples per BO update
     config.K = 1    # BO updates per outer step
     config.M = config.get_ref("B") * config.get_ref("K")  # number of new samples per outer step
+    config.in_contexts_selection = "global-best"  # "global-best" or "batch-best"
     config.system_prompts = ml_collections.FieldReference([
         "Keep the core structure of the best example solution and make minor modifications, such as fine-tuning constants, parameters, or local details, to achieve a better result.",
         "Propose a new approach rather than incremental modifications to the example solutions, exploring a fundamentally novel formulation, mechanism, or structure.",
