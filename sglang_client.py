@@ -35,7 +35,8 @@ SAMPLING_PARAMS = {
 class SGLangClient(TailscaleClient):
     """Generates responses on the SGLang servers, one request per prompt or per group of prompts.
 
-    generate and group_generate sample under the model's SAMPLING_PARAMS of the mode enable_thinking picks.
+    generate samples under the model's SAMPLING_PARAMS of the mode enable_thinking picks; group_generate decodes
+    greedily (temperature=0.0) by default or samples under SAMPLING_PARAMS when greedy=False.
     """
 
     tag = "tag:sglang-server"
@@ -70,7 +71,6 @@ class SGLangClient(TailscaleClient):
             "max_completion_tokens": self.max_new_tokens,
             "chat_template_kwargs": chat_template_kwargs,
             **data,
-            **self.sampling_params,
         }, workload)
         return completion["choices"][0]["message"]["content"] or ""
 
@@ -90,19 +90,21 @@ class SGLangClient(TailscaleClient):
         messages = [{"role": "user", "content": prompt}]
         if system_prompt is not None:
             messages.insert(0, {"role": "system", "content": system_prompt})
-        data = {"messages": messages, "separate_reasoning": False}
+        data = {"messages": messages, "separate_reasoning": False, **self.sampling_params}
         return await self.complete("v1/chat/completions", data)
 
     async def group_generate(
         self, prompts: list[str], weights: list[float], *, system_prompts: list[str | None] | None = None,
+        greedy: bool = True,
     ) -> str:
-        """Generates one response to a group of prompts, each token sampled from the product of the group's
-        distributions Π_k p_k^w_k.
+        """Generates one response to a group of prompts from the product of the group's distributions Π_k p_k^w_k,
+        decoding greedily (temperature=0.0) when greedy is True or sampling under SAMPLING_PARAMS otherwise.
 
         Args:
             prompts: The group's user messages.
             weights: The group's weights w_k, one per prompt.
             system_prompts: Optional system message per prompt, prepended before its user message when not None.
+            greedy: Whether to decode greedily (temperature=0.0); False uses the client's SAMPLING_PARAMS.
 
         Returns:
             The response, including thinking when enabled.
@@ -119,7 +121,8 @@ class SGLangClient(TailscaleClient):
                 else [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
                 for prompt, system_prompt in zip(prompts, system_prompts, strict=True)
             ]
-        data = {"messages": messages, "weights": weights}
+        sampling_params = {"temperature": 0.0} if greedy else self.sampling_params
+        data = {"messages": messages, "weights": weights, **sampling_params}
         return await self.complete("v1/chat/group_completions", data, workload=len(prompts))
 
 

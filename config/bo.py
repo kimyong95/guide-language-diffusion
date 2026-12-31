@@ -14,6 +14,8 @@ def get_config():
     config.B = 10   # samples per BO update
     config.K = 1    # BO updates per outer step
     config.M = config.get_ref("B") * config.get_ref("K")  # number of new samples per outer step
+    config.max_steps = 10  # outer steps of recent_prompts retained in BO observations
+    config.greedy = True   # greedy decoding (temperature=0.0) in group_generate; False uses default SAMPLING_PARAMS
     config.in_contexts_selection = "global-best"  # "global-best" or "batch-best"
     config.system_prompts = ml_collections.FieldReference([
         "Keep the core structure of the best example solution and make minor modifications, such as fine-tuning constants, parameters, or local details, to achieve a better result.",
@@ -25,9 +27,8 @@ def get_config():
 
     config.bo = ml_collections.ConfigDict()
     config.bo.ell = 1.0                # fixed RBF lengthscale on B_N
-    config.bo.sigma = 0.5              # fixed standardized observation noise std (variance = sigma^2)
-    config.bo.max_observations = 1000  # FIFO cap on retained observations (100 inner BO steps * B=10)
-    config.bo.num_candidates = 2000    # candidates per Soft-weighted Thompson Sampling batch
+    config.bo.sigma = 0.5              # fixed observation noise std on per-prompt Gaussian rank scores (variance = sigma^2)
+    config.bo.num_candidates = 2000    # candidates per Thompson Sampling batch
 
     config.model = ml_collections.ConfigDict()
     config.model.name = "qwen4-35b-a3b"
