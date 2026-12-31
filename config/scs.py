@@ -10,7 +10,7 @@ def get_config():
     config.task.name = "circle-packing"
 
     config.L = 100  # number of steps
-    config.M = 100  # number of new samples per step
+    config.M = 10   # number of new samples per step
     config.E = 3    # number of in-context examples
     config.in_contexts_selection = "best"  # "random" or "best"
     config.system_prompts = ml_collections.FieldReference([

@@ -12,7 +12,7 @@ def get_config():
     config.L = 100  # total number of outer steps
     config.E = 3    # number of historical top distinct in-context examples per prompt
     config.B = 10   # samples per BO update
-    config.K = 10   # BO updates per outer step
+    config.K = 1    # BO updates per outer step
     config.M = config.get_ref("B") * config.get_ref("K")  # number of new samples per outer step
     config.system_prompts = ml_collections.FieldReference([
         "Keep the core structure of the best example solution and make minor modifications, such as fine-tuning constants, parameters, or local details, to achieve a better result.",
