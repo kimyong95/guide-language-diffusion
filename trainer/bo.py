@@ -8,15 +8,15 @@ via trainer.scs.Trainer.select_best_in_contexts—either across all previous out
 N = len(config.system_prompts) strategy system prompts. Over config.K inner BO updates of batch size config.B, it
 optimizes mixing weights w directly on the probability simplex Δ = {w : Σ w_i = 1, w_i ≥ 0} using a single exact
 BoTorch SingleTaskGP (fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))), observation noise variance
-sigma² · 2^(age / H), frozen constant mean 0, outcome_transform=None) fit on per-prompt Gaussian rank
-scores over all rewards (with non-finite rewards tied at the bottom rank) and UCB (μ(w) + κ_l σ(w), beta = κ_l², using
+sigma² · 2^(age / H), frozen constant mean 0, outcome_transform=None) fit on per-prompt standardized finite rewards
+((r - mean) / std, returning zeros on ties <= 3 ULPs and dropping non-finite samples) and UCB (μ(w) + κ_l σ(w), beta = κ_l², using
 UpperConfidenceBound for B = 1 and qUpperConfidenceBound for B > 1) optimized continuously on Δ via optimize_acqf
 (SLSQP with simplex equality constraint, raw_samples, num_restarts), with κ_l annealed linearly from
-config.bo.kappa_start to config.bo.kappa_end across the config.L outer steps. Raw observations (including -inf and outer
-step index) are indexed by user prompt and normalized just-in-time at proposal time; the outer loop tracks
-recent_prompts and retains only prompts used in the most recent config.max_steps outer steps. Responses are decoded
-greedily (temperature=0.0) when config.greedy is True or sampled under the client's default SAMPLING_PARAMS otherwise,
-from the product of the N distributions weighted by w.
+config.bo.kappa_start to config.bo.kappa_end across the config.L outer steps. Finite observations (with outer step
+index) are indexed by user prompt and normalized just-in-time at proposal time; the outer loop tracks recent_prompts
+and retains only prompts used in the most recent config.max_steps outer steps. Responses are decoded greedily
+(temperature=0.0) when config.greedy is True or sampled under the client's default SAMPLING_PARAMS otherwise, from the
+product of the N distributions weighted by w.
 
 Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server on Tailscale.
 """
@@ -51,16 +51,28 @@ def gaussian_rank_transform(rewards: list[float]) -> torch.Tensor:
     return torch.as_tensor(norm.ppf((ranks - 0.5) / len(values)), dtype=torch.float64)
 
 
-class BayesianOptimizer:
-    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt Gaussian rank scores using UCB and optimize_acqf.
+def standardize_rewards(rewards: list[float]) -> torch.Tensor:
+    """Standardizes finite rewards to zero mean and unit std, returning zeros on ties (<= 3 ULPs)."""
+    values = torch.tensor(rewards, dtype=torch.float64)
+    if len(values) <= 1:
+        return torch.zeros_like(values)
+    std = values.std()
+    if std <= 3.0 * torch.finfo(values.dtype).eps * values.abs().max():
+        return torch.zeros_like(values)
+    return (values - values.mean()) / std
 
-    Operates directly on the probability simplex Δ ⊂ R^N, storing raw (weights, rewards, steps) observations keyed by
-    user prompt (including non-finite rewards). At proposal time, build_gp computes per-prompt Gaussian rank scores
-    just-in-time and fits a single exact SingleTaskGP with outcome_transform=None, fixed RBF lengthscale
-    ell = √(2(N-1)/(N(N+1))) (RMS random-pair distance under Dirichlet(1)), observation noise variance
-    sigma² · 2^(age / H) (or constant sigma² when H is None), and frozen constant mean 0.
-    Proposals maximize μ(w) + κ_l σ(w) (beta = κ_l², analytic UpperConfidenceBound for size=1 and qUpperConfidenceBound
-    for size>1) continuously on Δ via optimize_acqf (SLSQP), with κ_l annealed linearly from kappa_start to kappa_end.
+
+class BayesianOptimizer:
+    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt standardized finite rewards using UCB and optimize_acqf.
+
+    Operates directly on the probability simplex Δ ⊂ R^N, dropping non-finite rewards and storing finite
+    (weights, rewards, steps) observations keyed by user prompt. At proposal time, build_gp standardizes each prompt's
+    finite rewards to zero mean and unit std just-in-time and fits a single exact SingleTaskGP with
+    outcome_transform=None, fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))) (RMS random-pair distance under
+    Dirichlet(1)), observation noise variance sigma² · 2^(age / H) (or constant sigma² when H is None), and frozen
+    constant mean 0. Proposals maximize μ(w) + κ_l σ(w) (beta = κ_l², analytic UpperConfidenceBound for size=1 and
+    qUpperConfidenceBound for size>1) continuously on Δ via optimize_acqf (SLSQP), with κ_l annealed linearly from
+    kappa_start to kappa_end.
     """
 
     def __init__(
@@ -118,9 +130,12 @@ class BayesianOptimizer:
         return covar_module
 
     def observe(self, prompt: str, weights: torch.Tensor, rewards: list[float], step: int):
-        """Appends raw measured (weights, rewards, step) under prompt without normalizing or fitting."""
-        batch_w = weights.to(torch.float64)
-        batch_r = [float(reward) for reward in rewards]
+        """Appends finite (weights, rewards, step) under prompt, dropping non-finite samples."""
+        finite_idx = [i for i, r in enumerate(rewards) if math.isfinite(r)]
+        if not finite_idx:
+            return
+        batch_w = weights[finite_idx].to(torch.float64)
+        batch_r = [float(rewards[i]) for i in finite_idx]
         batch_steps = [int(step)] * len(batch_r)
         if prompt in self.observations:
             prev_w, prev_r, prev_steps = self.observations[prompt]
@@ -135,13 +150,13 @@ class BayesianOptimizer:
         self.observations = {prompt: obs for prompt, obs in self.observations.items() if prompt in prompts}
 
     def build_gp(self, current_step: int) -> tuple[torch.Tensor, torch.Tensor, SingleTaskGP]:
-        """Normalizes raw rewards per prompt just-in-time and builds the exact reward-GP with exponential noise decay."""
+        """Standardizes finite rewards per prompt just-in-time and builds the exact reward-GP with noise decay."""
         all_weights = []
         all_advantages = []
         all_steps = []
         for prompt_weights, prompt_rewards, prompt_steps in self.observations.values():
             all_weights.append(prompt_weights)
-            all_advantages.append(gaussian_rank_transform(prompt_rewards))
+            all_advantages.append(standardize_rewards(prompt_rewards))
             all_steps.extend(prompt_steps)
 
         obs_weights = torch.cat(all_weights, dim=0)
