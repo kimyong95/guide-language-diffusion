@@ -7,13 +7,14 @@ via trainer.scs.Trainer.select_best_in_contexts—either across all previous out
 "global-best") or from the latest outer step with any finite response ("batch-best")—and pairs it with the
 N = len(config.system_prompts) strategy system prompts. Over config.K inner BO updates of batch size config.B, it
 optimizes mixing weights w directly on the probability simplex Δ = {w : Σ w_i = 1, w_i ≥ 0} using a single exact
-BoTorch SingleTaskGP (fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))), fixed noise std sigma, frozen constant mean 0,
-outcome_transform=None) fit on per-prompt Gaussian rank scores over all rewards (with non-finite rewards tied at the
-bottom rank) and Thompson Sampling via draw_matheron_paths (or log NEI when config.B is 1). Raw observations (including
--inf) are indexed by user prompt and normalized just-in-time at proposal time; the outer loop tracks recent_prompts
-and retains only prompts used in the most recent config.max_steps outer steps. Responses are decoded greedily
-(temperature=0.0) when config.greedy is True or sampled under the client's default SAMPLING_PARAMS otherwise, from the
-product of the N distributions weighted by w.
+BoTorch SingleTaskGP (fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))), observation noise variance
+sigma² · 2^(age / H), frozen constant mean 0, outcome_transform=None) fit on per-prompt Gaussian rank
+scores over all rewards (with non-finite rewards tied at the bottom rank) and qLogNoisyExpectedImprovement optimized
+continuously on Δ via optimize_acqf (SLSQP with simplex equality constraint, raw_samples, num_restarts). Raw
+observations (including -inf and outer step index) are indexed by user prompt and normalized just-in-time at proposal
+time; the outer loop tracks recent_prompts and retains only prompts used in the most recent config.max_steps outer
+steps. Responses are decoded greedily (temperature=0.0) when config.greedy is True or sampled under the client's
+default SAMPLING_PARAMS otherwise, from the product of the N distributions weighted by w.
 
 Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server on Tailscale.
 """
@@ -27,10 +28,10 @@ import wandb
 from absl import flags
 from botorch.acquisition.logei import qLogNoisyExpectedImprovement
 from botorch.models import SingleTaskGP
-from botorch.sampling.pathwise import draw_matheron_paths
+from botorch.optim import optimize_acqf
+from botorch.utils.sampling import sample_simplex
 from gpytorch.constraints import GreaterThan
 from gpytorch.kernels import RBFKernel
-from gpytorch.likelihoods import GaussianLikelihood
 from ml_collections import config_flags
 from scipy.stats import norm, rankdata
 
@@ -47,53 +48,46 @@ def gaussian_rank_transform(rewards: list[float]) -> torch.Tensor:
     return torch.as_tensor(norm.ppf((ranks - 0.5) / len(values)), dtype=torch.float64)
 
 
-def project_weights(v: torch.Tensor) -> torch.Tensor:
-    """Exact orthogonal projection Π_Δ(v) onto the probability simplex Δ = {w ∈ R^N : Σ w_i = 1, w_i ≥ 0}."""
-    u, _ = torch.sort(v, dim=-1, descending=True)
-    cssv = torch.cumsum(u, dim=-1) - 1.0
-    ind = torch.arange(1, v.shape[-1] + 1, device=v.device, dtype=v.dtype)
-    cond = u - cssv / ind > 0
-    rho = cond.to(torch.int64).sum(dim=-1, keepdim=True)
-    theta = cssv.gather(-1, rho - 1) / rho.to(v.dtype)
-    return (v - theta).clamp_min(0.0)
-
-
-def sample_weights(num: int, N: int, dtype: torch.dtype) -> torch.Tensor:
-    """Samples points uniformly on the probability simplex Δ = {w ∈ R^N : Σ w_i = 1, w_i ≥ 0} via Dirichlet(1)."""
-    return torch.distributions.Dirichlet(torch.ones(N, dtype=dtype)).sample((num,))
-
-
 class BayesianOptimizer:
-    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt Gaussian rank scores using Thompson Sampling.
+    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt Gaussian rank scores using qLogNEI and optimize_acqf.
 
-    Operates directly on the probability simplex Δ ⊂ R^N, storing raw (weights, rewards) observations keyed by user
-    prompt (including non-finite rewards). At proposal time, build_gp computes per-prompt Gaussian rank scores
+    Operates directly on the probability simplex Δ ⊂ R^N, storing raw (weights, rewards, steps) observations keyed by
+    user prompt (including non-finite rewards). At proposal time, build_gp computes per-prompt Gaussian rank scores
     just-in-time and fits a single exact SingleTaskGP with outcome_transform=None, fixed RBF lengthscale
-    ell = √(2(N-1)/(N(N+1))) (RMS random-pair distance under Dirichlet(1)), fixed observation noise std sigma
-    (likelihood variance sigma²), and frozen constant mean 0. Each batch draws posterior paths via draw_matheron_paths
-    and maximizes f^(b); a batch of one maximizes log NEI(w) instead.
+    ell = √(2(N-1)/(N(N+1))) (RMS random-pair distance under Dirichlet(1)), observation noise variance
+    sigma² · 2^(age / H) (or constant sigma² when H is None), and frozen constant mean 0.
+    Proposals maximize qLogNoisyExpectedImprovement continuously on Δ via optimize_acqf (SLSQP).
     """
 
-    def __init__(self, N: int, *, sigma: float, num_candidates: int):
+    def __init__(
+        self, N: int, *, sigma: float, raw_samples: int = 1000, num_restarts: int = 10, H: float | None = 10.0,
+    ):
         if N < 2:
             raise ValueError("N must be at least 2")
         if sigma <= 0:
             raise ValueError("sigma must be positive")
-        if num_candidates < 1:
-            raise ValueError("num_candidates must be at least 1")
+        if raw_samples < 1:
+            raise ValueError("raw_samples must be at least 1")
+        if num_restarts < 1:
+            raise ValueError("num_restarts must be at least 1")
+        if H is not None and H <= 0:
+            raise ValueError("H must be positive or None")
         self.N = N
         self.ell = math.sqrt(2.0 * (N - 1) / (N * (N + 1)))
         self.sigma = sigma
-        self.num_candidates = num_candidates
-        self.observations: dict[str, tuple[torch.Tensor, list[float]]] = {}
+        self.raw_samples = raw_samples
+        self.num_restarts = num_restarts
+        self.H = H
+        self.observations: dict[str, tuple[torch.Tensor, list[float], list[int]]] = {}
 
     @property
     def num_observations(self) -> int:
         """Total number of retained raw observations across all prompts."""
-        return sum(len(rewards) for _, rewards in self.observations.values())
+        return sum(len(rewards) for _, rewards, _ in self.observations.values())
 
     def __str__(self) -> str:
-        return f"hist={self.num_observations} prompts={len(self.observations)} ell={self.ell:.3f} sigma={self.sigma:.3f}"
+        hl = "inf" if self.H is None else f"{self.H:g}"
+        return f"hist={self.num_observations} prompts={len(self.observations)} ell={self.ell:.3f} sigma={self.sigma:.3f} H={hl}"
 
     def make_covar_module(self) -> RBFKernel:
         """Isotropic RBF kernel with fixed lengthscale ell."""
@@ -102,38 +96,47 @@ class BayesianOptimizer:
         covar_module.raw_lengthscale.requires_grad_(False)
         return covar_module
 
-    def observe(self, prompt: str, weights: torch.Tensor, rewards: list[float]):
-        """Appends raw measured (weights, rewards) under prompt without normalizing or fitting."""
+    def observe(self, prompt: str, weights: torch.Tensor, rewards: list[float], step: int):
+        """Appends raw measured (weights, rewards, step) under prompt without normalizing or fitting."""
         batch_w = weights.to(torch.float64)
         batch_r = [float(reward) for reward in rewards]
+        batch_steps = [int(step)] * len(batch_r)
         if prompt in self.observations:
-            prev_w, prev_r = self.observations[prompt]
-            self.observations[prompt] = (torch.cat([prev_w, batch_w], dim=0), prev_r + batch_r)
+            prev_w, prev_r, prev_steps = self.observations[prompt]
+            self.observations[prompt] = (
+                torch.cat([prev_w, batch_w], dim=0), prev_r + batch_r, prev_steps + batch_steps,
+            )
         else:
-            self.observations[prompt] = (batch_w, batch_r)
+            self.observations[prompt] = (batch_w, batch_r, batch_steps)
 
     def keep_prompts(self, prompts: set[str]):
         """Retains only observations whose prompt key is in prompts."""
         self.observations = {prompt: obs for prompt, obs in self.observations.items() if prompt in prompts}
 
-    def build_gp(self) -> tuple[torch.Tensor, torch.Tensor, SingleTaskGP]:
-        """Normalizes raw rewards per prompt just-in-time and builds the exact reward-GP (fixed ell, sigma, mean 0)."""
+    def build_gp(self, current_step: int) -> tuple[torch.Tensor, torch.Tensor, SingleTaskGP]:
+        """Normalizes raw rewards per prompt just-in-time and builds the exact reward-GP with exponential noise decay."""
         all_weights = []
         all_advantages = []
-        for prompt_weights, prompt_rewards in self.observations.values():
+        all_steps = []
+        for prompt_weights, prompt_rewards, prompt_steps in self.observations.values():
             all_weights.append(prompt_weights)
             all_advantages.append(gaussian_rank_transform(prompt_rewards))
+            all_steps.extend(prompt_steps)
 
         obs_weights = torch.cat(all_weights, dim=0)
         obs_advantages = torch.cat(all_advantages, dim=0)
+        base_var = self.sigma ** 2
+        if self.H is None:
+            obs_noise_var = torch.full((len(obs_weights),), base_var, dtype=torch.float64)
+        else:
+            obs_steps = torch.tensor(all_steps, dtype=torch.float64)
+            age = (float(current_step) - obs_steps).clamp_min(0.0)
+            obs_noise_var = (base_var * (2.0 ** (age / self.H))).clamp_max(1e6)
 
-        likelihood = GaussianLikelihood(noise_constraint=GreaterThan(1e-6))
-        likelihood.noise = self.sigma ** 2
-        likelihood.raw_noise.requires_grad_(False)
         reward_gp = SingleTaskGP(
             obs_weights,
             obs_advantages[:, None],
-            likelihood=likelihood,
+            train_Yvar=obs_noise_var[:, None],
             covar_module=self.make_covar_module(),
             outcome_transform=None,
         )
@@ -142,48 +145,25 @@ class BayesianOptimizer:
         reward_gp.likelihood.eval()
         return obs_weights, obs_advantages, reward_gp
 
-    def propose(self, size: int) -> torch.Tensor:
-        """Selects a batch by Thompson Sampling, or the maximizer of log NEI(w) if size is 1."""
+    def propose(self, size: int, step: int) -> torch.Tensor:
+        """Selects a batch of size candidates maximizing qLogNoisyExpectedImprovement on Δ via optimize_acqf."""
         if not self.observations:
-            return sample_weights(size, self.N, torch.float64)
+            return sample_simplex(self.N, size, dtype=torch.float64)
 
-        obs_weights, obs_advantages, reward_gp = self.build_gp()
-        n = len(obs_weights)
-
-        # Local perturbations around top/observed points (scaled by ell) + global uniform draws on Δ.
-        n_local = self.num_candidates // 2
-        n_global = self.num_candidates - n_local
-        n_top = n_local // 2
-        n_obs = n_local - n_top
-        top_pool = obs_advantages.topk(min(n, 20)).indices
-        obs_pool = torch.arange(n)
-        local_scale = self.ell
-        idx = torch.cat([
-            top_pool[torch.randint(len(top_pool), (n_top,))],
-            obs_pool[torch.randint(len(obs_pool), (n_obs,))],
-        ])
-        base = project_weights(obs_weights[idx])
-        std = local_scale * (0.05 + 0.45 * torch.rand(n_local, 1, dtype=torch.float64))
-        W_local = project_weights(base + std * torch.randn(n_local, self.N, dtype=torch.float64))
-        W_cand = torch.cat([W_local, sample_weights(n_global, self.N, torch.float64)], dim=0)
-
-        if size == 1:
-            return self.propose_ei(reward_gp, obs_weights, W_cand)
-        else:
-            return self.propose_ts(reward_gp, W_cand, size)
-
-    @torch.no_grad()
-    def propose_ei(self, reward_gp: SingleTaskGP, obs_weights: torch.Tensor, W_cand: torch.Tensor) -> torch.Tensor:
-        """Selects one candidate maximizing log NEI(w)."""
+        obs_weights, _, reward_gp = self.build_gp(step)
         log_nei = qLogNoisyExpectedImprovement(reward_gp, X_baseline=obs_weights, prune_baseline=True)
-        score = log_nei(W_cand[:, None])
-        return W_cand[score.argmax(dim=-1, keepdim=True)].clone()
-
-    @torch.no_grad()
-    def propose_ts(self, reward_gp: SingleTaskGP, W_cand: torch.Tensor, size: int) -> torch.Tensor:
-        """Selects a batch of size candidates by Thompson Sampling."""
-        f_samp = draw_matheron_paths(reward_gp, sample_shape=torch.Size([size]))(W_cand)
-        return W_cand[f_samp.argmax(dim=-1)].clone()
+        bounds = torch.stack([torch.zeros(self.N), torch.ones(self.N)]).to(torch.float64)
+        equality_constraints = [(torch.arange(self.N), torch.ones(self.N, dtype=torch.float64), 1.0)]
+        candidates, _ = optimize_acqf(
+            log_nei,
+            bounds=bounds,
+            q=size,
+            num_restarts=self.num_restarts,
+            raw_samples=self.raw_samples,
+            equality_constraints=equality_constraints,
+            sequential=True,
+        )
+        return candidates.detach().clone()
 
 
 class Trainer(BaseTrainer):
@@ -212,11 +192,11 @@ class Trainer(BaseTrainer):
         responses = []
         step_rewards = []
         for k in range(self.config.K):
-            weights = bo.propose(self.config.B)
+            weights = bo.propose(self.config.B, l)
             batch, rewards = zip(*await asyncio.gather(
                 *(self.group_generate_and_evaluate(prompts, w, system_prompts) for w in weights.tolist()),
             ))
-            bo.observe(prompt, weights, list(rewards))
+            bo.observe(prompt, weights, list(rewards), l)
             for i, (w, reward) in enumerate(zip(weights, rewards, strict=True), k * self.config.B + 1):
                 print(f"[step {l + 1} sample {i}] weights={w.tolist()} reward={reward}", flush=True)
             responses.extend(batch)
