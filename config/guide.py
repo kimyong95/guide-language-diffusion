@@ -12,7 +12,7 @@ def get_config():
     config.L = 100  # number of steps
     config.M = 10   # number of new samples per step
     config.E = 3    # number of in-context examples
-    config.ema = 0.2  # EMA step size η in g_ema = (1 - η) * g_ema + η * (g - mean(g))
+    config.ema = 0.1  # EMA step size η in g_ema = (1 - η) * g_ema + η * (g - mean(g))
     config.in_contexts_selection = "batch-best"  # "batch-best" or "global-best"
     config.scale = 1.0  # radius R in w* = (1/N) 1 + R * g_ema / ||g_ema||_2 (sqrt(N - 1/N) ≈ 2.19089)
     config.greedy = False  # stochastic sampling so M samples from fixed w* are diverse
