@@ -11,8 +11,8 @@ def get_config():
 
     config.L = 100  # total number of outer steps
     config.E = 3    # number of top distinct in-context examples per prompt
-    config.B = 1    # samples per BO update
-    config.K = 10   # BO updates per outer step
+    config.B = 10   # samples per BO update
+    config.K = 1    # BO updates per outer step
     config.M = config.get_ref("B") * config.get_ref("K")  # number of new samples per outer step
     config.max_steps = 100  # outer steps of recent_prompts retained in BO observations
     config.greedy = False   # greedy decoding (temperature=0.0) in group_generate; False uses default SAMPLING_PARAMS
@@ -28,6 +28,8 @@ def get_config():
     config.bo = ml_collections.ConfigDict()
     config.bo.sigma = 0.5              # fixed observation noise std on per-prompt Gaussian rank scores (variance = sigma^2)
     config.bo.H = 10                   # outer steps for observation precision to halve via sigma^2 * 2^(age / H) (None disables decay)
+    config.bo.kappa_start = 2.0        # initial UCB exploration coefficient κ (annealed linearly to kappa_end)
+    config.bo.kappa_end = 0.0          # final UCB exploration coefficient κ at the last outer step
     config.bo.raw_samples = 1000       # initial simplex samples screened by optimize_acqf
     config.bo.num_restarts = 10        # SLSQP multi-start restarts in optimize_acqf
 

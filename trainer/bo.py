@@ -9,12 +9,14 @@ N = len(config.system_prompts) strategy system prompts. Over config.K inner BO u
 optimizes mixing weights w directly on the probability simplex Δ = {w : Σ w_i = 1, w_i ≥ 0} using a single exact
 BoTorch SingleTaskGP (fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))), observation noise variance
 sigma² · 2^(age / H), frozen constant mean 0, outcome_transform=None) fit on per-prompt Gaussian rank
-scores over all rewards (with non-finite rewards tied at the bottom rank) and qLogNoisyExpectedImprovement optimized
-continuously on Δ via optimize_acqf (SLSQP with simplex equality constraint, raw_samples, num_restarts). Raw
-observations (including -inf and outer step index) are indexed by user prompt and normalized just-in-time at proposal
-time; the outer loop tracks recent_prompts and retains only prompts used in the most recent config.max_steps outer
-steps. Responses are decoded greedily (temperature=0.0) when config.greedy is True or sampled under the client's
-default SAMPLING_PARAMS otherwise, from the product of the N distributions weighted by w.
+scores over all rewards (with non-finite rewards tied at the bottom rank) and UCB (μ(w) + κ_l σ(w), beta = κ_l², using
+UpperConfidenceBound for B = 1 and qUpperConfidenceBound for B > 1) optimized continuously on Δ via optimize_acqf
+(SLSQP with simplex equality constraint, raw_samples, num_restarts), with κ_l annealed linearly from
+config.bo.kappa_start to config.bo.kappa_end across the config.L outer steps. Raw observations (including -inf and outer
+step index) are indexed by user prompt and normalized just-in-time at proposal time; the outer loop tracks
+recent_prompts and retains only prompts used in the most recent config.max_steps outer steps. Responses are decoded
+greedily (temperature=0.0) when config.greedy is True or sampled under the client's default SAMPLING_PARAMS otherwise,
+from the product of the N distributions weighted by w.
 
 Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server on Tailscale.
 """
@@ -26,7 +28,8 @@ import sys
 import torch
 import wandb
 from absl import flags
-from botorch.acquisition.logei import qLogNoisyExpectedImprovement
+from botorch.acquisition.analytic import UpperConfidenceBound
+from botorch.acquisition.monte_carlo import qUpperConfidenceBound
 from botorch.models import SingleTaskGP
 from botorch.optim import optimize_acqf
 from botorch.utils.sampling import sample_simplex
@@ -49,18 +52,27 @@ def gaussian_rank_transform(rewards: list[float]) -> torch.Tensor:
 
 
 class BayesianOptimizer:
-    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt Gaussian rank scores using qLogNEI and optimize_acqf.
+    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt Gaussian rank scores using UCB and optimize_acqf.
 
     Operates directly on the probability simplex Δ ⊂ R^N, storing raw (weights, rewards, steps) observations keyed by
     user prompt (including non-finite rewards). At proposal time, build_gp computes per-prompt Gaussian rank scores
     just-in-time and fits a single exact SingleTaskGP with outcome_transform=None, fixed RBF lengthscale
     ell = √(2(N-1)/(N(N+1))) (RMS random-pair distance under Dirichlet(1)), observation noise variance
     sigma² · 2^(age / H) (or constant sigma² when H is None), and frozen constant mean 0.
-    Proposals maximize qLogNoisyExpectedImprovement continuously on Δ via optimize_acqf (SLSQP).
+    Proposals maximize μ(w) + κ_l σ(w) (beta = κ_l², analytic UpperConfidenceBound for size=1 and qUpperConfidenceBound
+    for size>1) continuously on Δ via optimize_acqf (SLSQP), with κ_l annealed linearly from kappa_start to kappa_end.
     """
 
     def __init__(
-        self, N: int, *, sigma: float, raw_samples: int = 1000, num_restarts: int = 10, H: float | None = 10.0,
+        self,
+        N: int,
+        *,
+        sigma: float,
+        raw_samples: int = 1000,
+        num_restarts: int = 10,
+        H: float | None = 10.0,
+        kappa_start: float = 2.0,
+        kappa_end: float = 0.0,
     ):
         if N < 2:
             raise ValueError("N must be at least 2")
@@ -72,13 +84,22 @@ class BayesianOptimizer:
             raise ValueError("num_restarts must be at least 1")
         if H is not None and H <= 0:
             raise ValueError("H must be positive or None")
+        if kappa_start < 0 or kappa_end < 0:
+            raise ValueError("kappa_start and kappa_end must be non-negative")
         self.N = N
         self.ell = math.sqrt(2.0 * (N - 1) / (N * (N + 1)))
         self.sigma = sigma
         self.raw_samples = raw_samples
         self.num_restarts = num_restarts
         self.H = H
+        self.kappa_start = kappa_start
+        self.kappa_end = kappa_end
         self.observations: dict[str, tuple[torch.Tensor, list[float], list[int]]] = {}
+
+    def kappa(self, step: int, total_steps: int) -> float:
+        """Linearly annealed UCB exploration coefficient κ_l at outer step index step."""
+        progress = step / max(total_steps - 1, 1)
+        return self.kappa_start + (self.kappa_end - self.kappa_start) * progress
 
     @property
     def num_observations(self) -> int:
@@ -145,23 +166,24 @@ class BayesianOptimizer:
         reward_gp.likelihood.eval()
         return obs_weights, obs_advantages, reward_gp
 
-    def propose(self, size: int, step: int) -> torch.Tensor:
-        """Selects a batch of size candidates maximizing qLogNoisyExpectedImprovement on Δ via optimize_acqf."""
+    def propose(self, size: int, step: int, kappa: float) -> torch.Tensor:
+        """Selects a batch of size candidates maximizing UCB (beta = kappa^2) on Δ via optimize_acqf."""
         if not self.observations:
             return sample_simplex(self.N, size, dtype=torch.float64)
 
-        obs_weights, _, reward_gp = self.build_gp(step)
-        log_nei = qLogNoisyExpectedImprovement(reward_gp, X_baseline=obs_weights, prune_baseline=True)
+        _, _, reward_gp = self.build_gp(step)
+        beta = kappa ** 2
+        ucb = UpperConfidenceBound(reward_gp, beta=beta) if size == 1 else qUpperConfidenceBound(reward_gp, beta=beta)
         bounds = torch.stack([torch.zeros(self.N), torch.ones(self.N)]).to(torch.float64)
         equality_constraints = [(torch.arange(self.N), torch.ones(self.N, dtype=torch.float64), 1.0)]
         candidates, _ = optimize_acqf(
-            log_nei,
+            ucb,
             bounds=bounds,
             q=size,
             num_restarts=self.num_restarts,
             raw_samples=self.raw_samples,
             equality_constraints=equality_constraints,
-            sequential=True,
+            sequential=size > 1,
         )
         return candidates.detach().clone()
 
@@ -191,8 +213,9 @@ class Trainer(BaseTrainer):
         prompts = [prompt] * len(system_prompts)
         responses = []
         step_rewards = []
+        kappa = bo.kappa(l, self.config.L)
         for k in range(self.config.K):
-            weights = bo.propose(self.config.B, l)
+            weights = bo.propose(self.config.B, l, kappa)
             batch, rewards = zip(*await asyncio.gather(
                 *(self.group_generate_and_evaluate(prompts, w, system_prompts) for w in weights.tolist()),
             ))
@@ -207,16 +230,17 @@ class Trainer(BaseTrainer):
         """Logs one step's rewards and responses to W&B and prints a summary line."""
         L, M = self.config.L, self.config.M
         objective_evaluations = (l + 1) * M
+        kappa = bo.kappa(l, L)
         rewards_tensor = torch.tensor(rewards, dtype=torch.float64)
         rewards_finite = rewards_tensor[rewards_tensor.isfinite()]
         batch_best = rewards_finite.max().item() if len(rewards_finite) else -math.inf
-        extra = {"step": l, "bo-history": bo.num_observations, "bo-prompts": len(bo.observations)}
+        extra = {"step": l, "bo-history": bo.num_observations, "bo-prompts": len(bo.observations), "bo-kappa": kappa}
         self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards_tensor, extra=extra)
         self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards_tensor, responses=responses, prompts=prompts)
         print(
             f"[step {l + 1:3d}/{L} | eval {objective_evaluations:5d}/{L * M}] "
             f"batch_best={batch_best:8.4f} best={self.log_best_so_far_rewards:8.4f} "
-            f"finite={len(rewards_finite):3d}/{M} {bo}",
+            f"finite={len(rewards_finite):3d}/{M} kappa={kappa:.2f} {bo}",
             flush=True,
         )
 
