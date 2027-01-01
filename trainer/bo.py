@@ -6,8 +6,8 @@ been seen, it builds prompt_with_rewards from the top 1 to config.E valid respon
 via trainer.scs.Trainer.select_best_in_contexts—either across all previous outer steps (config.in_contexts_selection =
 "global-best") or from the latest outer step with any finite response ("batch-best")—and pairs it with the
 N = len(config.system_prompts) strategy system prompts. Over config.K inner BO updates of batch size config.B, it
-optimizes mixing weights w directly on the constraint ball B_N = {w : Σ w_i = 1, (1/N) Σ w_i² ≤ 1} using a single
-exact BoTorch SingleTaskGP (fixed RBF lengthscale ell, fixed noise std sigma, frozen constant mean 0,
+optimizes mixing weights w directly on the probability simplex Δ = {w : Σ w_i = 1, w_i ≥ 0} using a single exact
+BoTorch SingleTaskGP (fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))), fixed noise std sigma, frozen constant mean 0,
 outcome_transform=None) fit on per-prompt Gaussian rank scores over all rewards (with non-finite rewards tied at the
 bottom rank) and Thompson Sampling via draw_matheron_paths (or log NEI when config.B is 1). Raw observations (including
 -inf) are indexed by user prompt and normalized just-in-time at proposal time; the outer loop tracks recent_prompts
@@ -48,46 +48,41 @@ def gaussian_rank_transform(rewards: list[float]) -> torch.Tensor:
 
 
 def project_weights(v: torch.Tensor) -> torch.Tensor:
-    """Exact orthogonal projection Π_B(v) onto B = {w ∈ R^N : Σ w_i = 1, (1/N) Σ w_i² ≤ 1}."""
-    N = v.shape[-1]
-    radius = math.sqrt(N - 1.0 / N)
-    centered = v - v.mean(-1, keepdim=True)
-    scale = (radius / centered.norm(dim=-1, keepdim=True).clamp_min(1e-12)).clamp_max(1.0)
-    return 1.0 / N + centered * scale
+    """Exact orthogonal projection Π_Δ(v) onto the probability simplex Δ = {w ∈ R^N : Σ w_i = 1, w_i ≥ 0}."""
+    u, _ = torch.sort(v, dim=-1, descending=True)
+    cssv = torch.cumsum(u, dim=-1) - 1.0
+    ind = torch.arange(1, v.shape[-1] + 1, device=v.device, dtype=v.dtype)
+    cond = u - cssv / ind > 0
+    rho = cond.to(torch.int64).sum(dim=-1, keepdim=True)
+    theta = cssv.gather(-1, rho - 1) / rho.to(v.dtype)
+    return (v - theta).clamp_min(0.0)
 
 
 def sample_weights(num: int, N: int, dtype: torch.dtype) -> torch.Tensor:
-    """Samples points in B with uniform direction on the sphere and uniform radius in [0, √(N - 1/N)]."""
-    radius = math.sqrt(N - 1.0 / N)
-    direction = torch.randn(num, N, dtype=dtype)
-    direction = direction - direction.mean(-1, keepdim=True)
-    direction = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-    radii = radius * torch.rand(num, 1, dtype=dtype)
-    return 1.0 / N + radii * direction
+    """Samples points uniformly on the probability simplex Δ = {w ∈ R^N : Σ w_i = 1, w_i ≥ 0} via Dirichlet(1)."""
+    return torch.distributions.Dirichlet(torch.ones(N, dtype=dtype)).sample((num,))
 
 
 class BayesianOptimizer:
     """BoTorch-backed exact SingleTaskGP optimizer on per-prompt Gaussian rank scores using Thompson Sampling.
 
-    Operates directly on R^N, storing raw (weights, rewards) observations keyed by user prompt (including non-finite
-    rewards). At proposal time, build_gp computes per-prompt Gaussian rank scores just-in-time and fits a single exact
-    SingleTaskGP with outcome_transform=None, fixed RBF lengthscale ell, fixed observation noise std sigma (likelihood
-    variance sigma²), and frozen constant mean 0. Each batch draws posterior paths via draw_matheron_paths and
-    maximizes f^(b); a batch of one maximizes log NEI(w) instead.
+    Operates directly on the probability simplex Δ ⊂ R^N, storing raw (weights, rewards) observations keyed by user
+    prompt (including non-finite rewards). At proposal time, build_gp computes per-prompt Gaussian rank scores
+    just-in-time and fits a single exact SingleTaskGP with outcome_transform=None, fixed RBF lengthscale
+    ell = √(2(N-1)/(N(N+1))) (RMS random-pair distance under Dirichlet(1)), fixed observation noise std sigma
+    (likelihood variance sigma²), and frozen constant mean 0. Each batch draws posterior paths via draw_matheron_paths
+    and maximizes f^(b); a batch of one maximizes log NEI(w) instead.
     """
 
-    def __init__(self, N: int, *, ell: float, sigma: float, num_candidates: int):
+    def __init__(self, N: int, *, sigma: float, num_candidates: int):
         if N < 2:
             raise ValueError("N must be at least 2")
-        if ell <= 0:
-            raise ValueError("ell must be positive")
         if sigma <= 0:
             raise ValueError("sigma must be positive")
         if num_candidates < 1:
             raise ValueError("num_candidates must be at least 1")
         self.N = N
-        self.radius = math.sqrt(N - 1.0 / N)
-        self.ell = ell
+        self.ell = math.sqrt(2.0 * (N - 1) / (N * (N + 1)))
         self.sigma = sigma
         self.num_candidates = num_candidates
         self.observations: dict[str, tuple[torch.Tensor, list[float]]] = {}
@@ -155,14 +150,14 @@ class BayesianOptimizer:
         obs_weights, obs_advantages, reward_gp = self.build_gp()
         n = len(obs_weights)
 
-        # Local perturbations around top/observed points (scaled by ell) + global draws in B_N.
+        # Local perturbations around top/observed points (scaled by ell) + global uniform draws on Δ.
         n_local = self.num_candidates // 2
         n_global = self.num_candidates - n_local
         n_top = n_local // 2
         n_obs = n_local - n_top
         top_pool = obs_advantages.topk(min(n, 20)).indices
         obs_pool = torch.arange(n)
-        local_scale = min(self.ell, self.radius)
+        local_scale = self.ell
         idx = torch.cat([
             top_pool[torch.randint(len(top_pool), (n_top,))],
             obs_pool[torch.randint(len(obs_pool), (n_obs,))],

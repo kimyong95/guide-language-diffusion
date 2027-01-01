@@ -14,9 +14,9 @@ def get_config():
     config.B = 10   # samples per BO update
     config.K = 1    # BO updates per outer step
     config.M = config.get_ref("B") * config.get_ref("K")  # number of new samples per outer step
-    config.max_steps = 10  # outer steps of recent_prompts retained in BO observations
-    config.greedy = True   # greedy decoding (temperature=0.0) in group_generate; False uses default SAMPLING_PARAMS
-    config.in_contexts_selection = "global-best"  # "global-best" or "batch-best"
+    config.max_steps = 100  # outer steps of recent_prompts retained in BO observations
+    config.greedy = False   # greedy decoding (temperature=0.0) in group_generate; False uses default SAMPLING_PARAMS
+    config.in_contexts_selection = "batch-best"  # "global-best" or "batch-best"
     config.system_prompts = ml_collections.FieldReference([
         "Keep the core structure of the best example solution and make minor modifications, such as fine-tuning constants, parameters, or local details, to achieve a better result.",
         "Propose a new approach rather than incremental modifications to the example solutions, exploring a fundamentally novel formulation, mechanism, or structure.",
@@ -26,7 +26,6 @@ def get_config():
     ], field_type=object)  # list[str] of N strategy system prompts mixed by BO
 
     config.bo = ml_collections.ConfigDict()
-    config.bo.ell = 1.0                # fixed RBF lengthscale on B_N
     config.bo.sigma = 0.5              # fixed observation noise std on per-prompt Gaussian rank scores (variance = sigma^2)
     config.bo.num_candidates = 2000    # candidates per Thompson Sampling batch
 
