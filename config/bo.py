@@ -26,7 +26,7 @@ def get_config():
     ], field_type=object)  # list[str] of N strategy system prompts mixed by BO
 
     config.bo = ml_collections.ConfigDict()
-    config.bo.sigma = 0.5              # fixed observation noise std on per-prompt Gaussian rank scores (variance = sigma^2)
+    config.bo.sigma = 0.5              # fixed observation noise std on per-prompt batch top-1 indicators (variance = sigma^2)
     config.bo.H = 10                   # outer steps for observation precision to halve via sigma^2 * 2^(age / H) (None disables decay)
     config.bo.kappa_start = 2.0        # initial UCB exploration coefficient κ (annealed linearly to kappa_end)
     config.bo.kappa_end = 0.0          # final UCB exploration coefficient κ at the last outer step

@@ -8,13 +8,13 @@ via trainer.scs.Trainer.select_best_in_contexts—either across all previous out
 N = len(config.system_prompts) strategy system prompts. Over config.K inner BO updates of batch size config.B, it
 optimizes mixing weights w directly on the probability simplex Δ = {w : Σ w_i = 1, w_i ≥ 0} using a single exact
 BoTorch SingleTaskGP (fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))), observation noise variance
-sigma² · 2^(age / H), frozen constant mean 0, outcome_transform=None) fit on per-prompt standardized finite rewards
-((r - mean) / std, returning zeros on ties <= 3 ULPs and dropping non-finite samples) and UCB (μ(w) + κ_l σ(w), beta = κ_l², using
-UpperConfidenceBound for B = 1 and qUpperConfidenceBound for B > 1) optimized continuously on Δ via optimize_acqf
-(SLSQP with simplex equality constraint, raw_samples, num_restarts), with κ_l annealed linearly from
-config.bo.kappa_start to config.bo.kappa_end across the config.L outer steps. Finite observations (with outer step
-index) are indexed by user prompt and normalized just-in-time at proposal time; the outer loop tracks recent_prompts
-and retains only prompts used in the most recent config.max_steps outer steps. Responses are decoded greedily
+sigma² · 2^(age / H), frozen constant mean 0, outcome_transform=None) fit on per-prompt batch top-1 indicators
+(1/k for the k samples tied at the finite max, 0 for all others including non-finite samples) and UCB (μ(w) + κ_l σ(w),
+beta = κ_l², using UpperConfidenceBound for B = 1 and qUpperConfidenceBound for B > 1) optimized continuously on Δ via
+optimize_acqf (SLSQP with simplex equality constraint, raw_samples, num_restarts), with κ_l annealed linearly from
+config.bo.kappa_start to config.bo.kappa_end across the config.L outer steps. All observations (with outer step
+index, non-finite rewards normalized to -inf) are indexed by user prompt and scored just-in-time at proposal time;
+the outer loop tracks recent_prompts and retains only prompts used in the most recent config.max_steps outer steps. Responses are decoded greedily
 (temperature=0.0) when config.greedy is True or sampled under the client's default SAMPLING_PARAMS otherwise, from the
 product of the N distributions weighted by w.
 
@@ -36,7 +36,6 @@ from botorch.utils.sampling import sample_simplex
 from gpytorch.constraints import GreaterThan
 from gpytorch.kernels import RBFKernel
 from ml_collections import config_flags
-from scipy.stats import norm, rankdata
 
 from trainer.base import BaseTrainer
 from trainer.scs import Trainer as SCSTrainer
@@ -44,35 +43,26 @@ from trainer.scs import Trainer as SCSTrainer
 FLAGS = flags.FLAGS
 
 
-def gaussian_rank_transform(rewards: list[float]) -> torch.Tensor:
-    """Maps rewards to midpoint normal scores Φ⁻¹((rank - 0.5) / m) with non-finite values tied at the bottom."""
-    values = [r if math.isfinite(r) else -math.inf for r in rewards]
-    ranks = rankdata(values, method="average")
-    return torch.as_tensor(norm.ppf((ranks - 0.5) / len(values)), dtype=torch.float64)
-
-
-def standardize_rewards(rewards: list[float]) -> torch.Tensor:
-    """Standardizes finite rewards to zero mean and unit std, returning zeros on ties (<= 3 ULPs)."""
-    values = torch.tensor(rewards, dtype=torch.float64)
-    if len(values) <= 1:
+def top1_indicator(rewards: list[float]) -> torch.Tensor:
+    """Batch top-1 indicator: 1/k for the k samples tied at the finite max, 0 for all others (and when none are finite)."""
+    values = torch.tensor([r if math.isfinite(r) else -math.inf for r in rewards], dtype=torch.float64)
+    if not values.isfinite().any():
         return torch.zeros_like(values)
-    std = values.std()
-    if std <= 3.0 * torch.finfo(values.dtype).eps * values.abs().max():
-        return torch.zeros_like(values)
-    return (values - values.mean()) / std
+    winners = (values == values.max()).to(torch.float64)
+    return winners / winners.sum()
 
 
 class BayesianOptimizer:
-    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt standardized finite rewards using UCB and optimize_acqf.
+    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt batch top-1 indicators using UCB and optimize_acqf.
 
-    Operates directly on the probability simplex Δ ⊂ R^N, dropping non-finite rewards and storing finite
-    (weights, rewards, steps) observations keyed by user prompt. At proposal time, build_gp standardizes each prompt's
-    finite rewards to zero mean and unit std just-in-time and fits a single exact SingleTaskGP with
-    outcome_transform=None, fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))) (RMS random-pair distance under
-    Dirichlet(1)), observation noise variance sigma² · 2^(age / H) (or constant sigma² when H is None), and frozen
-    constant mean 0. Proposals maximize μ(w) + κ_l σ(w) (beta = κ_l², analytic UpperConfidenceBound for size=1 and
-    qUpperConfidenceBound for size>1) continuously on Δ via optimize_acqf (SLSQP), with κ_l annealed linearly from
-    kappa_start to kappa_end.
+    Operates directly on the probability simplex Δ ⊂ R^N, retaining all (weights, rewards, steps) observations keyed by
+    user prompt with non-finite rewards normalized to -inf. At proposal time, build_gp maps each prompt's rewards to
+    top-1 indicators (1/k for ties at the finite max, 0 for all others including non-finite samples) just-in-time and
+    fits a single exact SingleTaskGP with outcome_transform=None, fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))) (RMS
+    random-pair distance under Dirichlet(1)), observation noise variance sigma² · 2^(age / H) (or constant sigma² when
+    H is None), and frozen constant mean 0. Proposals maximize μ(w) + κ_l σ(w) (beta = κ_l², analytic
+    UpperConfidenceBound for size=1 and qUpperConfidenceBound for size>1) continuously on Δ via optimize_acqf (SLSQP),
+    with κ_l annealed linearly from kappa_start to kappa_end.
     """
 
     def __init__(
@@ -130,12 +120,11 @@ class BayesianOptimizer:
         return covar_module
 
     def observe(self, prompt: str, weights: torch.Tensor, rewards: list[float], step: int):
-        """Appends finite (weights, rewards, step) under prompt, dropping non-finite samples."""
-        finite_idx = [i for i, r in enumerate(rewards) if math.isfinite(r)]
-        if not finite_idx:
+        """Appends (weights, rewards, step) under prompt, normalizing non-finite rewards to -inf."""
+        if not rewards:
             return
-        batch_w = weights[finite_idx].to(torch.float64)
-        batch_r = [float(rewards[i]) for i in finite_idx]
+        batch_w = weights.to(torch.float64)
+        batch_r = [float(r) if math.isfinite(r) else -math.inf for r in rewards]
         batch_steps = [int(step)] * len(batch_r)
         if prompt in self.observations:
             prev_w, prev_r, prev_steps = self.observations[prompt]
@@ -150,13 +139,13 @@ class BayesianOptimizer:
         self.observations = {prompt: obs for prompt, obs in self.observations.items() if prompt in prompts}
 
     def build_gp(self, current_step: int) -> tuple[torch.Tensor, torch.Tensor, SingleTaskGP]:
-        """Standardizes finite rewards per prompt just-in-time and builds the exact reward-GP with noise decay."""
+        """Computes batch top-1 indicators per prompt just-in-time and builds the exact reward-GP with noise decay."""
         all_weights = []
         all_advantages = []
         all_steps = []
         for prompt_weights, prompt_rewards, prompt_steps in self.observations.values():
             all_weights.append(prompt_weights)
-            all_advantages.append(standardize_rewards(prompt_rewards))
+            all_advantages.append(top1_indicator(prompt_rewards))
             all_steps.extend(prompt_steps)
 
         obs_weights = torch.cat(all_weights, dim=0)
@@ -213,7 +202,7 @@ class Trainer(BaseTrainer):
         super().__init__(config)
 
     async def group_generate_and_evaluate(
-        self, prompts: list[str], weights: list[float], system_prompts: list[str],
+        self, prompts: list[str], weights: list[float], system_prompts: list[str | None],
     ) -> tuple[str, float]:
         """Returns a response from the weighted mixture of (system_prompt, prompt) pairs (greedy or sampled per
         config.greedy) and its reward."""
@@ -222,7 +211,7 @@ class Trainer(BaseTrainer):
         return response, reward
 
     async def run_bo_step(
-        self, l: int, bo: BayesianOptimizer, prompt: str, system_prompts: list[str],
+        self, l: int, bo: BayesianOptimizer, prompt: str, system_prompts: list[str | None],
     ) -> tuple[list[str], list[float]]:
         """Runs K BO updates of batch size B over (system_prompts, prompt), returning all M responses and rewards."""
         prompts = [prompt] * len(system_prompts)
