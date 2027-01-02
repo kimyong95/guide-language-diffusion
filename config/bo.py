@@ -9,12 +9,11 @@ def get_config():
     config.task = ml_collections.ConfigDict()
     config.task.name = "nonlinear-oscillator-2"
 
-    config.L = 100  # total number of outer steps
+    config.L = 10   # total number of outer steps
     config.E = 3    # number of top distinct in-context examples per prompt
     config.B = 10   # samples per BO update
-    config.K = 1    # BO updates per outer step
+    config.K = 10   # BO updates per outer step
     config.M = config.get_ref("B") * config.get_ref("K")  # number of new samples per outer step
-    config.max_steps = 100  # outer steps of recent_prompts retained in BO observations
     config.greedy = False   # greedy decoding (temperature=0.0) in group_generate; False uses default SAMPLING_PARAMS
     config.in_contexts_selection = "batch-best"  # "global-best" or "batch-best"
     config.system_prompts = ml_collections.FieldReference([
@@ -27,7 +26,7 @@ def get_config():
 
     config.bo = ml_collections.ConfigDict()
     config.bo.sigma = 0.5              # fixed observation noise std on per-prompt batch top-1 indicators (variance = sigma^2)
-    config.bo.H = 10                   # outer steps for observation precision to halve via sigma^2 * 2^(age / H) (None disables decay)
+    config.bo.H = 3                    # outer steps for observation precision to halve via sigma^2 * 2^(age / H) (None disables decay)
     config.bo.kappa_start = 2.0        # initial UCB exploration coefficient κ (annealed linearly to kappa_end)
     config.bo.kappa_end = 0.0          # final UCB exploration coefficient κ at the last outer step
     config.bo.num_candidates = 1024    # Sobol candidates on the unit sphere screened by optimize_acqf_discrete

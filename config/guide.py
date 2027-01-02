@@ -9,10 +9,11 @@ def get_config():
     config.task = ml_collections.ConfigDict()
     config.task.name = "stress-strain"
 
-    config.L = 100  # number of steps
-    config.M = 10   # number of new samples per step
+    config.L = 10   # number of steps
+    config.M = 100  # number of new samples per step
     config.E = 3    # number of in-context examples
-    config.update_interval = 10  # update w* every update_interval steps from the immediately preceding step's log_probs
+    config.k = 10   # subset size for exact E[max@k] winner weights in score_agents
+    config.update_interval = 1  # update w* every update_interval steps from the immediately preceding step's log_probs
     config.in_contexts_selection = "batch-best"  # "batch-best" or "global-best"
     config.greedy = False  # stochastic sampling so M samples from fixed w* are diverse
     config.system_prompts = ml_collections.FieldReference([

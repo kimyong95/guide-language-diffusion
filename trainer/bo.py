@@ -8,14 +8,14 @@ via trainer.scs.Trainer.select_best_in_contexts—either across all previous out
 N = len(config.system_prompts) strategy system prompts. Over config.K inner BO updates of batch size config.B, it
 optimizes mixing weights w on the affine unit sphere S = {w : Σ w_i = 1, ||w - (1/N)1||_2 = 1} using a single exact
 BoTorch SingleTaskGP (fixed RBF lengthscale ell = √2, observation noise variance sigma² · 2^(age / H), frozen constant
-mean 0, outcome_transform=None) fit on per-prompt batch top-1 indicators (1/k for the k samples tied at the finite max,
+mean 0, outcome_transform=None) fit on per-batch (B) top-1 indicators (1/k for the k samples tied at the finite max,
 0 for all others including non-finite samples) and UCB (μ(w) + κ_l σ(w), beta = κ_l², using UpperConfidenceBound for
 B = 1 and qUpperConfidenceBound for B > 1) maximized over config.bo.num_candidates scrambled Sobol points on S via
 optimize_acqf_discrete, with κ_l annealed linearly from config.bo.kappa_start to config.bo.kappa_end across the config.L
-outer steps. All observations (with outer step index, non-finite rewards normalized to -inf) are indexed by user prompt
-and scored just-in-time at proposal time; the outer loop tracks recent_prompts and retains only prompts used in the most
-recent config.max_steps outer steps. Responses are decoded greedily (temperature=0.0) when config.greedy is True or
-sampled under the client's default SAMPLING_PARAMS otherwise, from the product of the N distributions weighted by w.
+outer steps. Observations are stored as (weights, indicators, step) batches; older observations receive higher
+observation noise variance via sigma² · 2^(age / H). Responses are decoded greedily (temperature=0.0) when config.greedy
+is True or sampled under the client's default SAMPLING_PARAMS otherwise, from the product of the N distributions
+weighted by w.
 
 Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server on Tailscale.
 """
@@ -60,16 +60,16 @@ def sample_sphere(N: int, size: int) -> torch.Tensor:
 
 
 class BayesianOptimizer:
-    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt batch top-1 indicators using UCB on S.
+    """BoTorch-backed exact SingleTaskGP optimizer on per-batch top-1 indicators using UCB on S.
 
-    Operates on the affine unit sphere S = {w in R^N : 1^T w = 1, ||w - (1/N) 1||_2 = 1}. Retains all (weights,
-    rewards, steps) observations keyed by user prompt with non-finite rewards normalized to -inf. At proposal time,
-    build_gp maps each prompt's rewards to top-1 indicators (1/k for ties at the finite max, 0 for all others including
-    non-finite samples) just-in-time and fits a single exact SingleTaskGP with outcome_transform=None, fixed RBF
-    lengthscale ell = √2 (RMS random-pair distance on S), observation noise variance sigma² · 2^(age / H) (or constant
-    sigma² when H is None), and frozen constant mean 0. Proposals maximize μ(w) + κ_l σ(w) (beta = κ_l², analytic
-    UpperConfidenceBound for size=1 and qUpperConfidenceBound for size>1) over num_candidates scrambled Sobol points on
-    S via optimize_acqf_discrete, with κ_l annealed linearly from kappa_start to kappa_end.
+    Operates on the affine unit sphere S = {w in R^N : 1^T w = 1, ||w - (1/N) 1||_2 = 1}. Retains (weights,
+    indicators, step) batches, mapping each B-sized batch's rewards to top-1 indicators (1/k for ties at the finite
+    max, 0 for all others including non-finite samples) in observe. build_gp fits a single exact SingleTaskGP with
+    outcome_transform=None, fixed RBF lengthscale ell = √2 (RMS random-pair distance on S), observation noise variance
+    sigma² · 2^(age / H) (or constant sigma² when H is None), and frozen constant mean 0. Proposals maximize
+    μ(w) + κ_l σ(w) (beta = κ_l², analytic UpperConfidenceBound for size=1 and qUpperConfidenceBound for size>1) over
+    num_candidates scrambled Sobol points on S via optimize_acqf_discrete, with κ_l annealed linearly from kappa_start
+    to kappa_end.
     """
 
     def __init__(
@@ -99,7 +99,7 @@ class BayesianOptimizer:
         self.H = H
         self.kappa_start = kappa_start
         self.kappa_end = kappa_end
-        self.observations: dict[str, tuple[torch.Tensor, list[float], list[int]]] = {}
+        self.observations: list[tuple[torch.Tensor, torch.Tensor, int]] = []
 
     def kappa(self, step: int, total_steps: int) -> float:
         """Linearly annealed UCB exploration coefficient κ_l at outer step index step."""
@@ -108,12 +108,12 @@ class BayesianOptimizer:
 
     @property
     def num_observations(self) -> int:
-        """Total number of retained raw observations across all prompts."""
-        return sum(len(rewards) for _, rewards, _ in self.observations.values())
+        """Total number of retained observations across all batches."""
+        return sum(len(advantages) for _, advantages, _ in self.observations)
 
     def __str__(self) -> str:
         hl = "inf" if self.H is None else f"{self.H:g}"
-        return f"hist={self.num_observations} prompts={len(self.observations)} ell={self.ell:.3f} sigma={self.sigma:.3f} H={hl}"
+        return f"hist={self.num_observations} batches={len(self.observations)} ell={self.ell:.3f} sigma={self.sigma:.3f} H={hl}"
 
     def make_covar_module(self) -> RBFKernel:
         """Isotropic RBF kernel with fixed lengthscale ell."""
@@ -122,42 +122,24 @@ class BayesianOptimizer:
         covar_module.raw_lengthscale.requires_grad_(False)
         return covar_module
 
-    def observe(self, prompt: str, weights: torch.Tensor, rewards: list[float], step: int):
-        """Appends (weights, rewards, step) under prompt, normalizing non-finite rewards to -inf."""
+    def observe(self, weights: torch.Tensor, rewards: list[float], step: int):
+        """Appends one batch of (weights, top-1 indicators, step) observations."""
         if not rewards:
             return
-        batch_w = weights.to(torch.float64)
-        batch_r = [float(r) if math.isfinite(r) else -math.inf for r in rewards]
-        batch_steps = [int(step)] * len(batch_r)
-        if prompt in self.observations:
-            prev_w, prev_r, prev_steps = self.observations[prompt]
-            self.observations[prompt] = (
-                torch.cat([prev_w, batch_w], dim=0), prev_r + batch_r, prev_steps + batch_steps,
-            )
-        else:
-            self.observations[prompt] = (batch_w, batch_r, batch_steps)
-
-    def keep_prompts(self, prompts: set[str]):
-        """Retains only observations whose prompt key is in prompts."""
-        self.observations = {prompt: obs for prompt, obs in self.observations.items() if prompt in prompts}
+        self.observations.append((weights.to(torch.float64), top1_indicator(rewards), int(step)))
 
     def build_gp(self, current_step: int) -> tuple[torch.Tensor, torch.Tensor, SingleTaskGP]:
-        """Computes batch top-1 indicators per prompt just-in-time and builds the exact reward-GP with noise decay."""
-        all_weights = []
-        all_advantages = []
-        all_steps = []
-        for prompt_weights, prompt_rewards, prompt_steps in self.observations.values():
-            all_weights.append(prompt_weights)
-            all_advantages.append(top1_indicator(prompt_rewards))
-            all_steps.extend(prompt_steps)
-
-        obs_weights = torch.cat(all_weights, dim=0)
-        obs_advantages = torch.cat(all_advantages, dim=0)
+        """Concatenates retained batches and builds the exact reward-GP with noise decay."""
+        obs_weights = torch.cat([w for w, _, _ in self.observations], dim=0)
+        obs_advantages = torch.cat([adv for _, adv, _ in self.observations], dim=0)
         base_var = self.sigma ** 2
         if self.H is None:
             obs_noise_var = torch.full((len(obs_weights),), base_var, dtype=torch.float64)
         else:
-            obs_steps = torch.tensor(all_steps, dtype=torch.float64)
+            obs_steps = torch.cat([
+                torch.full((len(adv),), float(step), dtype=torch.float64)
+                for _, adv, step in self.observations
+            ], dim=0)
             age = (float(current_step) - obs_steps).clamp_min(0.0)
             obs_noise_var = (base_var * (2.0 ** (age / self.H))).clamp_max(1e6)
 
@@ -191,8 +173,8 @@ class Trainer(BaseTrainer):
     def __init__(self, config):
         if config.in_contexts_selection not in ("global-best", "batch-best"):
             raise ValueError(f"Unknown in_contexts_selection={config.in_contexts_selection!r}; expected 'global-best' or 'batch-best'")
-        if len(config.system_prompts) < 2 or config.B < 1 or config.K < 1 or config.E < 1 or config.max_steps < 1:
-            raise ValueError("system_prompts must have at least 2 entries, and B, K, E and max_steps must be positive")
+        if len(config.system_prompts) < 2 or config.B < 1 or config.K < 1 or config.E < 1:
+            raise ValueError("system_prompts must have at least 2 entries, and B, K and E must be positive")
         super().__init__(config)
 
     async def group_generate_and_evaluate(
@@ -217,7 +199,7 @@ class Trainer(BaseTrainer):
             batch, rewards = zip(*await asyncio.gather(
                 *(self.group_generate_and_evaluate(prompts, w, system_prompts) for w in weights.tolist()),
             ))
-            bo.observe(prompt, weights, list(rewards), l)
+            bo.observe(weights, list(rewards), l)
             for i, (w, reward) in enumerate(zip(weights, rewards, strict=True), k * self.config.B + 1):
                 print(f"[step {l + 1} sample {i}] weights={w.tolist()} reward={reward}", flush=True)
             responses.extend(batch)
@@ -232,7 +214,7 @@ class Trainer(BaseTrainer):
         rewards_tensor = torch.tensor(rewards, dtype=torch.float64)
         rewards_finite = rewards_tensor[rewards_tensor.isfinite()]
         batch_best = rewards_finite.max().item() if len(rewards_finite) else -math.inf
-        extra = {"step": l, "bo-history": bo.num_observations, "bo-prompts": len(bo.observations), "bo-kappa": kappa}
+        extra = {"step": l, "bo-history": bo.num_observations, "bo-batches": len(bo.observations), "bo-kappa": kappa}
         self.log_rewards(objective_evaluations=objective_evaluations, rewards=rewards_tensor, extra=extra)
         self.log_responses(objective_evaluations=objective_evaluations, rewards=rewards_tensor, responses=responses, prompts=prompts)
         print(
@@ -249,7 +231,6 @@ class Trainer(BaseTrainer):
         system_prompts = list(self.config.system_prompts)
         bo = BayesianOptimizer(len(system_prompts), **self.config.bo)
         dataset: list[tuple[str, float]] = []
-        recent_prompts: list[str] = []
         for l in range(L):
             if dataset:
                 [in_contexts] = SCSTrainer.select_best_in_contexts(dataset, task, 1, E)
@@ -258,9 +239,6 @@ class Trainer(BaseTrainer):
                     rewards=[reward for _, reward in in_contexts],
                 )
                 responses, rewards = await self.run_bo_step(l, bo, prompt, system_prompts)
-                recent_prompts.append(prompt)
-                recent_prompts = recent_prompts[-self.config.max_steps:]
-                bo.keep_prompts(set(recent_prompts))
             else:
                 prompt = task.prompt()
                 responses, rewards = zip(*await asyncio.gather(*map(self.generate_and_evaluate, [prompt] * M)))
