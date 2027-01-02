@@ -1,17 +1,18 @@
-"""Searches config.task.name's programs with online EMA product-of-distributions mixing over config.system_prompts.
+"""Searches config.task.name's programs with periodic product-of-distributions mixing over config.system_prompts.
 
-Before any finite response has been seen, each step samples config.M responses to task.prompt() without a system
-prompt. Once a finite response has been seen, every step builds prompt_with_rewards from the top 1 to config.E valid
-responses with distinct contexts and rewards via trainer.scs.Trainer.select_best_in_contexts—either from the latest
+Before any finite response has been seen (e.g. step 0), each step samples config.M responses to task.prompt() without a
+system prompt. Once a finite response has been seen, every step builds prompt_with_rewards from the top 1 to config.E
+valid responses with distinct contexts and rewards via trainer.scs.Trainer.select_best_in_contexts—either from the latest
 step with any finite response (config.in_contexts_selection = "batch-best") or across all previous steps
-("global-best")—and runs one online mirror-ascent / EMA update:
-- Sample config.M responses from the current mixture Π_i p_i^{w_i} via group_generate (greedy=config.greedy, False by
-  default so the M samples are diverse; initialized to uniform w = (1/N) 1).
-- Score those M responses under all N = len(config.system_prompts) candidate system prompts via client.log_probs
-  (base-free /v1/chat/log_probs on the SGLang servers), compute g = Phi_tilde^T u with centered top-1 indicator u
-  (max-reward / zero-temperature forward-KL gradient).
-- When ||g - mean(g)||_2 > 1e-12, update g_ema = (1 - config.ema) * g_ema + config.ema * (g - mean(g)) and set
-  w = (1/N) 1 + g_ema / ||g_ema||_2.
+("global-best"):
+- Steps 1 .. update_interval - 1 sample without a system prompt (weights is None).
+- Every config.update_interval steps (l > 0 and l % config.update_interval == 0, e.g. 10, 20, ..., 90), score the
+  immediately preceding prompt_with_rewards step (l - 1) under all N = len(config.system_prompts) candidate system
+  prompts via client.log_probs (base-free /v1/chat/log_probs on the SGLang servers), compute g = Phi_tilde^T u with
+  centered top-1 indicator u (max-reward / zero-temperature forward-KL gradient), and when ||g - mean(g)||_2 > 1e-12
+  set w = (1/N) 1 + (g - mean(g)) / ||g - mean(g)||_2 (unit sphere, no EMA).
+- Steps [l, ..., l + update_interval - 1] sample config.M responses from Π_i p_i^{w_i} via group_generate
+  (greedy=config.greedy, False by default so the M samples are diverse).
 
 Run python trainer/guide.py --config config/guide.py with SGLang servers and a tasks server on Tailscale.
 """
@@ -76,8 +77,8 @@ class Trainer(BaseTrainer):
             )
         if len(config.system_prompts) < 2 or config.M < 1 or config.E < 1:
             raise ValueError("system_prompts must have >= 2 entries, and M and E must be >= 1")
-        if not (0.0 < config.ema <= 1.0):
-            raise ValueError("ema must be in (0, 1]")
+        if config.update_interval < 1:
+            raise ValueError("update_interval must be >= 1")
         super().__init__(config)
 
     async def group_generate_and_evaluate(
@@ -96,7 +97,7 @@ class Trainer(BaseTrainer):
         responses,
         rewards,
         prompts: list[str],
-        weights: torch.Tensor,
+        weights: torch.Tensor | None = None,
         agent_scores: torch.Tensor | None = None,
     ):
         """Logs one step's rewards, responses, and mixture metrics to W&B and prints a summary line."""
@@ -106,8 +107,9 @@ class Trainer(BaseTrainer):
         rewards_finite = rewards_tensor[rewards_tensor.isfinite()]
         batch_best = rewards_finite.max().item() if len(rewards_finite) else -math.inf
         extra = {"step": l}
-        for i, value in enumerate(weights.tolist()):
-            extra[f"weight-{i}"] = value
+        if weights is not None:
+            for i, value in enumerate(weights.tolist()):
+                extra[f"weight-{i}"] = value
         if agent_scores is not None:
             for i, value in enumerate(agent_scores.tolist()):
                 extra[f"agent-score-{i}"] = value
@@ -121,39 +123,43 @@ class Trainer(BaseTrainer):
         )
 
     async def run(self):
-        """Runs config.L steps of online EMA product-of-distributions mixing over config.system_prompts."""
+        """Runs config.L steps of periodic unit-sphere product-of-distributions mixing over config.system_prompts."""
         task, L, M, E = self.task, self.config.L, self.config.M, self.config.E
         system_prompts = list(self.config.system_prompts)
         N = len(system_prompts)
         dataset: list[tuple[str, float]] = []
-        weights = torch.full((N,), 1.0 / N, dtype=torch.float64)
-        g_ema = torch.zeros(N, dtype=torch.float64)
+        weights: torch.Tensor | None = None
+        last_step: tuple[str, list[str], list[float]] | None = None
         for l in range(L):
             agent_scores = None
             if dataset:
+                if l > 0 and l % self.config.update_interval == 0 and last_step is not None:
+                    prev_prompt, prev_responses, prev_rewards = last_step
+                    mean_logprobs = await self.client.log_probs(prev_prompt, system_prompts, prev_responses)
+                    agent_scores = score_agents(mean_logprobs, prev_rewards)
+                    if (agent_scores - agent_scores.mean()).norm() > 1e-12:
+                        weights = compute_mixture_weights(agent_scores)
+                    scores_str = ", ".join(f"{v:+.4f}" for v in agent_scores.tolist())
+                    weights_str = "None" if weights is None else "[" + ", ".join(f"{v:+.4f}" for v in weights.tolist()) + "]"
+                    print(
+                        f"[step {l + 1:3d}/{L} | mix] from_step={l} "
+                        f"agent_scores=[{scores_str}] weights={weights_str}",
+                        flush=True,
+                    )
                 [in_contexts] = SCSTrainer.select_best_in_contexts(dataset, task, 1, E)
                 prompt = task.prompt_with_rewards(
                     responses=[response for response, _ in in_contexts],
                     rewards=[reward for _, reward in in_contexts],
                 )
-                prompts_group = [prompt] * N
-                weights_list = weights.tolist()
-                responses, rewards = zip(*await asyncio.gather(
-                    *(self.group_generate_and_evaluate(prompts_group, weights_list, system_prompts) for _ in range(M)),
-                ))
-                mean_logprobs = await self.client.log_probs(prompt, system_prompts, list(responses))
-                agent_scores = score_agents(mean_logprobs, list(rewards))
-                g_centered = agent_scores - agent_scores.mean()
-                if g_centered.norm() > 1e-12:
-                    g_ema = (1.0 - self.config.ema) * g_ema + self.config.ema * g_centered
-                    weights = compute_mixture_weights(g_ema)
-                scores_str = ", ".join(f"{v:+.4f}" for v in agent_scores.tolist())
-                weights_str = ", ".join(f"{v:+.4f}" for v in weights.tolist())
-                print(
-                    f"[step {l + 1:3d}/{L} | mix] ema={self.config.ema:.2f} "
-                    f"agent_scores=[{scores_str}] weights=[{weights_str}]",
-                    flush=True,
-                )
+                if weights is None:
+                    responses, rewards = zip(*await asyncio.gather(*map(self.generate_and_evaluate, [prompt] * M)))
+                else:
+                    prompts_group = [prompt] * N
+                    weights_list = weights.tolist()
+                    responses, rewards = zip(*await asyncio.gather(
+                        *(self.group_generate_and_evaluate(prompts_group, weights_list, system_prompts) for _ in range(M)),
+                    ))
+                last_step = (prompt, list(responses), list(rewards))
             else:
                 prompt = task.prompt()
                 responses, rewards = zip(*await asyncio.gather(*map(self.generate_and_evaluate, [prompt] * M)))
@@ -177,7 +183,7 @@ if __name__ == "__main__":
     config_flags.DEFINE_config_file(
         "config",
         "config/guide.py",
-        "Online EMA product-of-distributions mixture configuration.",
+        "Periodic unit-sphere product-of-distributions mixture configuration.",
     )
     FLAGS(sys.argv)
     trainer = Trainer(FLAGS.config)

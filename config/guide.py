@@ -12,7 +12,7 @@ def get_config():
     config.L = 100  # number of steps
     config.M = 10   # number of new samples per step
     config.E = 3    # number of in-context examples
-    config.ema = 0.1  # EMA step size η in g_ema = (1 - η) * g_ema + η * (g - mean(g))
+    config.update_interval = 10  # update w* every update_interval steps from the immediately preceding step's log_probs
     config.in_contexts_selection = "batch-best"  # "batch-best" or "global-best"
     config.greedy = False  # stochastic sampling so M samples from fixed w* are diverse
     config.system_prompts = ml_collections.FieldReference([
