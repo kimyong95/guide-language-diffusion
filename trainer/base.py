@@ -2,6 +2,7 @@ import math
 import os
 import random
 import sys
+import tempfile
 import numpy as np
 import torch
 import wandb
@@ -57,15 +58,21 @@ class BaseTrainer:
 
     def log_code(self):
         cwd = os.path.abspath(os.getcwd())
-        imported_py_files = set()
-        for module in sys.modules.values():
-            path = getattr(module, "__file__", None)
-            if path and path.endswith(".py"):
-                abs_path = os.path.abspath(path)
-                if abs_path.startswith(cwd):
-                    imported_py_files.add(abs_path)
-
-        wandb.run.log_code(".", include_fn=lambda path: path in imported_py_files)
+        pixi_dir = os.path.join(cwd, ".pixi") + os.sep
+        imported_py_files = {
+            abs_path
+            for module in sys.modules.values()
+            if (path := getattr(module, "__file__", None)) and path.endswith(".py")
+            and (abs_path := os.path.abspath(path)).startswith(cwd + os.sep)
+            and not abs_path.startswith(pixi_dir)
+            and os.path.isfile(abs_path)
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for abs_path in sorted(imported_py_files):
+                dst = os.path.join(tmp_dir, os.path.relpath(abs_path, cwd))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.symlink(abs_path, dst)
+            wandb.run.log_code(tmp_dir)
 
     def log_rewards(self, objective_evaluations, rewards, extra={}):
         rewards_finite = rewards[rewards.isfinite()]
