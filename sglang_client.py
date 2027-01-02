@@ -125,6 +125,33 @@ class SGLangClient(TailscaleClient):
         data = {"messages": messages, "weights": weights, **sampling_params}
         return await self.complete("v1/chat/group_completions", data, workload=len(prompts))
 
+    async def log_probs(self, prompt: str, system_prompts: list[str | None], responses: list[str]) -> list[list[float]]:
+        """Scores responses under each system prompt at /v1/chat/log_probs (base-free).
+
+        Args:
+            prompt: The user message.
+            system_prompts: The N candidate system messages (None omits the system message).
+            responses: The M responses to score.
+
+        Returns:
+            mean_logprobs of shape (N, M).
+        """
+        chat_template_kwargs = {"enable_thinking": self.enable_thinking}
+        if self.enable_thinking:
+            chat_template_kwargs["reasoning_effort"] = self.reasoning_effort
+        messages = [
+            [{"role": "user", "content": prompt}]
+            if system_prompt is None
+            else [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
+            for system_prompt in system_prompts
+        ]
+        return (await self.post("v1/chat/log_probs", {
+            "model": self.model_name,
+            "messages": messages,
+            "responses": responses,
+            "chat_template_kwargs": chat_template_kwargs,
+        }, workload=len(system_prompts)))["mean_logprobs"]
+
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -7,15 +7,18 @@ to all of them. run_group_scheduler_process keeps groups whole:
 
 - group-FCFS: GroupPrefillAdder starts to prefill a group, first come first served, once all of its requests fit.
 - group-retraction: group_retract_decode retracts all of a group's requests when memory runs out.
+- group-abort: group_abort_request aborts all of a group's requests when any one is aborted.
 - group-decoding: group_update_running_batch asserts that only whole groups decode.
 
 group_completions serves a group over HTTP.
 """
 
 import collections
+import copy
 import os
 import uuid
 
+import numpy as np
 import torch
 from fastapi import Request
 from pydantic import BaseModel, FiniteFloat, PositiveInt
@@ -226,14 +229,35 @@ def group_retract_decode(*, batch, request_retirer, retract_decode=schedule_batc
     return retracted_reqs + split_reqs, new_token_ratio, reqs_to_abort
 
 
+def group_abort_request(self, recv_req, abort_request=Scheduler.abort_request):
+    """Scheduler.abort_request with group-abort: aborting any request in a group aborts all of its siblings in the
+    same tick so groups are never split across waiting or running batches."""
+    if recv_req.abort_all:
+        return abort_request(self, recv_req)
+    all_reqs = [
+        *(req for request_list in self.request_lists().values() for req in request_list),
+        *self.collect_inflight_reqs(),
+    ]
+    aborted_groups = {group(req) for req in all_reqs if group(req) and recv_req.matches(req.rid)}
+    abort_request(self, recv_req)
+    seen_rids = set()
+    for req in all_reqs:
+        if group(req) in aborted_groups and not recv_req.matches(req.rid) and req.rid not in seen_rids:
+            seen_rids.add(req.rid)
+            sibling_req = copy.copy(recv_req)
+            sibling_req.rid = req.rid
+            abort_request(self, sibling_req)
+
+
 def run_group_scheduler_process(*args, **kwargs):
-    """SGLang's run_scheduler_process with group-FCFS, group-retraction and group-decoding, and Qwen4's sparse decode run
-    by SGLang's Triton kernel before Hopper."""
+    """SGLang's run_scheduler_process with group-FCFS, group-retraction, group-abort and group-decoding, and Qwen4's
+    sparse decode run by SGLang's Triton kernel before Hopper."""
     # The default kernel fails to compile before Hopper: https://github.com/sgl-project/sglang/pull/58729
     qwen_sparse_attn_backend.is_hip = lambda: torch.cuda.get_device_capability()[0] < 9
     Req.reset_for_retract = group_reset_for_retract
     Scheduler.get_prefill_adder_class = get_group_prefill_adder_class
     Scheduler.update_running_batch = group_update_running_batch
+    Scheduler.abort_request = group_abort_request
     schedule_batch.decode_retraction_order = group_decode_retraction_order
     scheduler.retract_decode = group_retract_decode
     return scheduler.run_scheduler_process(*args, **kwargs)
@@ -303,8 +327,7 @@ async def group_completions(request: GroupCompletionRequest, raw_request: Reques
             "max_new_tokens": request.max_completion_tokens,
         })
         reqs = GenerateReqInput(input_ids=input_ids, sampling_params=sampling_params, custom_logit_processor=GroupLogitProcessor.to_str())
-        # Without the HTTP request, a disconnect cannot abort part of the group, which would stop the server.
-        outputs = await tokenizer_manager.generate_request(reqs, None).__anext__()
+        outputs = await tokenizer_manager.generate_request(reqs, raw_request).__anext__()
     except ValueError as error:
         return chat.create_error_response(str(error))
     return {
@@ -315,3 +338,57 @@ async def group_completions(request: GroupCompletionRequest, raw_request: Reques
             "finish_reason": outputs[0]["meta_info"]["finish_reason"]["type"],
         }],
     }
+
+
+class LogProbsRequest(BaseModel, extra="forbid"):
+    """Scores responses under N candidate prompts server-side, returning mean per-token log-probabilities (N, M)."""
+
+    model: str
+    messages: list[list[dict]]
+    responses: list[str]
+    chat_template_kwargs: dict | None = None
+
+
+async def log_probs(request: LogProbsRequest, raw_request: Request):
+    """Prefill-only endpoint scoring each response under all N candidate prompts, returning mean_logprobs (N, M)."""
+    from sglang.srt.entrypoints.http_server import get_global_state
+    chat = raw_request.app.state.openai_serving_chat
+    tokenizer_manager = chat.tokenizer_manager
+    tok = tokenizer_manager.tokenizer
+
+    N, M = len(request.messages), len(request.responses)
+    try:
+        if N < 1 or M < 1:
+            raise ValueError("messages and responses must both be non-empty")
+
+        def encode_messages(msgs: list[dict]) -> list[int]:
+            prompt, _ = chat._convert_to_internal_request(ChatCompletionRequest(
+                model=request.model, messages=msgs, chat_template_kwargs=request.chat_template_kwargs,
+            ))
+            return prompt.input_ids or tok.encode(prompt.text)
+
+        prompt_ids = [encode_messages(m) for m in request.messages]
+        max_req_input_len = get_global_state().scheduler_info["max_req_input_len"]
+        max_p_len = max(len(p) for p in prompt_ids)
+        start_lens = [len(p) - 1 for p in prompt_ids]
+        mean_lp = np.zeros((N, M), dtype=np.float64)
+
+        for j, resp_text in enumerate(request.responses):
+            r_ids = tok.encode(resp_text, add_special_tokens=False) if resp_text else []
+            r_ids = r_ids[:max(0, max_req_input_len - max_p_len - 2)] + [tok.eos_token_id]
+            reqs = GenerateReqInput(
+                input_ids=[p + r_ids for p in prompt_ids],
+                sampling_params=[{"max_new_tokens": 0}] * N,
+                return_logprob=[True] * N,
+                logprob_start_len=start_lens,
+            )
+            outputs = await tokenizer_manager.generate_request(reqs, raw_request).__anext__()
+            lp = np.array(
+                [[float(e[0]) if e[0] is not None else 0.0 for e in outputs[i]["meta_info"]["input_token_logprobs"][1:]] for i in range(N)],
+                dtype=np.float64,
+            )
+            mean_lp[:, j] = lp.mean(axis=1)
+    except ValueError as error:
+        return chat.create_error_response(str(error))
+
+    return {"model": request.model, "mean_logprobs": mean_lp.tolist()}

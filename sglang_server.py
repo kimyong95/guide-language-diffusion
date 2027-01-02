@@ -10,10 +10,12 @@ import argparse
 import os
 import signal
 
+os.environ.setdefault("SGLANG_LOGPROB_CHUNK_SIZE", "256")
+
 import torch
 from sglang.srt.utils import get_device_sm, kill_process_tree
 
-from sglang_extend import group_completions, run_group_scheduler_process
+from sglang_extend import group_completions, log_probs, run_group_scheduler_process
 
 QUANT_MODELS = {
     "qwen4-35b-a3b": {
@@ -96,6 +98,7 @@ def main():
     ])
 
     app.post("/v1/chat/group_completions")(group_completions)
+    app.post("/v1/chat/log_probs")(log_probs)
     app.post("/stop")(stop)
     try:
         launch_server(server_args, run_scheduler_process_func=run_group_scheduler_process)
