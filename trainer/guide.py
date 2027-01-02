@@ -8,13 +8,12 @@ step with any finite response (config.in_contexts_selection = "batch-best") or a
 - Sample config.M responses from the current mixture Π_i p_i^{w_i} via group_generate (greedy=config.greedy, False by
   default so the M samples are diverse; initialized to uniform w = (1/N) 1).
 - Score those M responses under all N = len(config.system_prompts) candidate system prompts via client.log_probs
-  (base-free /v1/chat/log_probs on the local SGLang servers), compute g = Phi_tilde^T u with centered top-1 indicator u
+  (base-free /v1/chat/log_probs on the SGLang servers), compute g = Phi_tilde^T u with centered top-1 indicator u
   (max-reward / zero-temperature forward-KL gradient).
 - When ||g - mean(g)||_2 > 1e-12, update g_ema = (1 - config.ema) * g_ema + config.ema * (g - mean(g)) and set
-  w = (1/N) 1 + config.scale * g_ema / ||g_ema||_2.
+  w = (1/N) 1 + g_ema / ||g_ema||_2.
 
-Run python trainer/guide.py --config config/guide.py with SGLang servers and a tasks server on Tailscale plus local
-log-prob SGLang servers.
+Run python trainer/guide.py --config config/guide.py with SGLang servers and a tasks server on Tailscale.
 """
 
 import asyncio
@@ -56,16 +55,16 @@ def score_agents(mean_logprobs: list[list[float]], rewards: list[float]) -> torc
     return torch.as_tensor(phi_tilde.T @ u, dtype=torch.float64)
 
 
-def compute_mixture_weights(scores: torch.Tensor, scale: float) -> torch.Tensor:
-    """Computes Section N mixture weights w* = (1/N) 1 + scale * g_tilde / ||g_tilde||_2."""
+def compute_mixture_weights(scores: torch.Tensor) -> torch.Tensor:
+    """Computes unit-sphere mixture weights w* = (1/N) 1 + g_tilde / ||g_tilde||_2."""
     N = scores.shape[-1]
     centered = scores.to(dtype=torch.float64)
     centered = centered - centered.mean()
     norm = centered.norm()
     uniform = torch.full((N,), 1.0 / N, dtype=torch.float64)
-    if norm <= 1e-12 or scale == 0.0:
+    if norm <= 1e-12:
         return uniform
-    return uniform + scale * (centered / norm)
+    return uniform + centered / norm
 
 
 class Trainer(BaseTrainer):
@@ -79,12 +78,10 @@ class Trainer(BaseTrainer):
             raise ValueError("system_prompts must have >= 2 entries, and M and E must be >= 1")
         if not (0.0 < config.ema <= 1.0):
             raise ValueError("ema must be in (0, 1]")
-        if config.scale < 0:
-            raise ValueError("scale must be non-negative")
         super().__init__(config)
 
     async def group_generate_and_evaluate(
-        self, prompts: list[str], weights: list[float], system_prompts: list[str],
+        self, prompts: list[str], weights: list[float], system_prompts: list[str | None],
     ) -> tuple[str, float]:
         """Returns a response from the weighted mixture of (system_prompt, prompt) pairs and its reward."""
         response = await self.client.group_generate(
@@ -149,11 +146,11 @@ class Trainer(BaseTrainer):
                 g_centered = agent_scores - agent_scores.mean()
                 if g_centered.norm() > 1e-12:
                     g_ema = (1.0 - self.config.ema) * g_ema + self.config.ema * g_centered
-                    weights = compute_mixture_weights(g_ema, self.config.scale)
+                    weights = compute_mixture_weights(g_ema)
                 scores_str = ", ".join(f"{v:+.4f}" for v in agent_scores.tolist())
                 weights_str = ", ".join(f"{v:+.4f}" for v in weights.tolist())
                 print(
-                    f"[step {l + 1:3d}/{L} | mix] ema={self.config.ema:.2f} scale={self.config.scale:.4f} "
+                    f"[step {l + 1:3d}/{L} | mix] ema={self.config.ema:.2f} "
                     f"agent_scores=[{scores_str}] weights=[{weights_str}]",
                     flush=True,
                 )

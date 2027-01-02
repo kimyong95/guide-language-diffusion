@@ -14,15 +14,14 @@ def get_config():
     config.E = 3    # number of in-context examples
     config.ema = 0.1  # EMA step size η in g_ema = (1 - η) * g_ema + η * (g - mean(g))
     config.in_contexts_selection = "batch-best"  # "batch-best" or "global-best"
-    config.scale = 1.0  # radius R in w* = (1/N) 1 + R * g_ema / ||g_ema||_2 (sqrt(N - 1/N) ≈ 2.19089)
     config.greedy = False  # stochastic sampling so M samples from fixed w* are diverse
     config.system_prompts = ml_collections.FieldReference([
-        "Keep the core structure of the best example solution and make minor modifications, such as fine-tuning constants, parameters, or local details, to achieve a better result.",
-        "Propose a new approach rather than incremental modifications to the example solutions, exploring a fundamentally novel formulation, mechanism, or structure.",
-        "Apply first-principles thinking: break the problem down to its fundamental truths rather than prior assumptions, identify the core bottleneck, and overcome it from the ground up.",
-        "Identify the distinct ideas or mechanisms across the example solutions and combine them to improve the solution.",
-        "Simplify the best example solution by removing redundant complexity, isolating its core mechanism, and producing a clean and robust solution.",
-    ], field_type=object)  # list[str] of N candidate strategies
+        "Apply decomposition as a divide-and-conquer strategy to break this complex problem down into simpler, more manageable parts. Aim to end up with sub-problems that can be understood and solved individually, breaking them down recursively if any part is still too complex. Then combine the individual sub-solutions into a complete solution.",
+        "Apply pattern recognition and generalisation by looking for elements that repeat or share similarities across the problem and existing solutions. Bring those separate but similar parts together and generalise them into a single, common approach. Use this generalisation to make your solution both simpler and more powerful.",
+        "Apply abstraction by expressing the core idea in this specific context while suppressing details that are irrelevant to it. Preserve only the information and structure that matter for solving the problem, and forget unnecessary noise and complexity. Reason about the problem through this simplified model to build a cleaner, stronger solution.",
+        "Apply algorithmic thinking to formulate a sequence of clearly defined, unambiguous steps with clear start and end points. Build on logical rules to make decisions and stitch them together using sequence, selection, iteration, and state. Express the solution as a precise, repeatable procedure that executes actions cleanly to reach the goal.",
+        None,
+    ], field_type=object)  # list[str | None] of N candidate strategies
 
     config.model = ml_collections.ConfigDict()
     config.model.name = "qwen4-35b-a3b"

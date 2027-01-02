@@ -18,20 +18,19 @@ def get_config():
     config.greedy = False   # greedy decoding (temperature=0.0) in group_generate; False uses default SAMPLING_PARAMS
     config.in_contexts_selection = "batch-best"  # "global-best" or "batch-best"
     config.system_prompts = ml_collections.FieldReference([
-        "Keep the core structure of the best example solution and make minor modifications, such as fine-tuning constants, parameters, or local details, to achieve a better result.",
-        "Propose a new approach rather than incremental modifications to the example solutions, exploring a fundamentally novel formulation, mechanism, or structure.",
-        "Apply first-principles thinking: break the problem down to its fundamental truths rather than prior assumptions, identify the core bottleneck, and overcome it from the ground up.",
-        "Identify the distinct ideas or mechanisms across the example solutions and combine them to improve the solution.",
-        "Simplify the best example solution by removing redundant complexity, isolating its core mechanism, and producing a clean and robust solution.",
-    ], field_type=object)  # list[str] of N strategy system prompts mixed by BO
+        "Apply decomposition as a divide-and-conquer strategy to break this complex problem down into simpler, more manageable parts. Aim to end up with sub-problems that can be understood and solved individually, breaking them down recursively if any part is still too complex. Then combine the individual sub-solutions into a complete solution.",
+        "Apply pattern recognition and generalisation by looking for elements that repeat or share similarities across the problem and existing solutions. Bring those separate but similar parts together and generalise them into a single, common approach. Use this generalisation to make your solution both simpler and more powerful.",
+        "Apply abstraction by expressing the core idea in this specific context while suppressing details that are irrelevant to it. Preserve only the information and structure that matter for solving the problem, and forget unnecessary noise and complexity. Reason about the problem through this simplified model to build a cleaner, stronger solution.",
+        "Apply algorithmic thinking to formulate a sequence of clearly defined, unambiguous steps with clear start and end points. Build on logical rules to make decisions and stitch them together using sequence, selection, iteration, and state. Express the solution as a precise, repeatable procedure that executes actions cleanly to reach the goal.",
+        None,
+    ], field_type=object)  # list[str | None] of N strategy system prompts mixed by BO
 
     config.bo = ml_collections.ConfigDict()
     config.bo.sigma = 0.5              # fixed observation noise std on per-prompt batch top-1 indicators (variance = sigma^2)
     config.bo.H = 10                   # outer steps for observation precision to halve via sigma^2 * 2^(age / H) (None disables decay)
     config.bo.kappa_start = 2.0        # initial UCB exploration coefficient κ (annealed linearly to kappa_end)
     config.bo.kappa_end = 0.0          # final UCB exploration coefficient κ at the last outer step
-    config.bo.raw_samples = 1000       # initial simplex samples screened by optimize_acqf
-    config.bo.num_restarts = 10        # SLSQP multi-start restarts in optimize_acqf
+    config.bo.num_candidates = 1024    # Sobol candidates on the unit sphere screened by optimize_acqf_discrete
 
     config.model = ml_collections.ConfigDict()
     config.model.name = "qwen4-35b-a3b"

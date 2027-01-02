@@ -7,7 +7,7 @@ if [[ -f .env ]]; then set -a; source .env; set +a; fi
 export NCCL_P2P_DISABLE=1
 
 model=${1:-qwen4-35b-a3b}
-port=$(shuf -i 20000-29999 -n 1)
+port=${PORT:-$(shuf -i 20000-29999 -n 1)}
 uid=$(hostname -s)-$$
 socket=/tmp/tailscale-socket/$uid.sock
 

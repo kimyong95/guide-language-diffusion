@@ -6,17 +6,16 @@ been seen, it builds prompt_with_rewards from the top 1 to config.E valid respon
 via trainer.scs.Trainer.select_best_in_contexts—either across all previous outer steps (config.in_contexts_selection =
 "global-best") or from the latest outer step with any finite response ("batch-best")—and pairs it with the
 N = len(config.system_prompts) strategy system prompts. Over config.K inner BO updates of batch size config.B, it
-optimizes mixing weights w directly on the probability simplex Δ = {w : Σ w_i = 1, w_i ≥ 0} using a single exact
-BoTorch SingleTaskGP (fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))), observation noise variance
-sigma² · 2^(age / H), frozen constant mean 0, outcome_transform=None) fit on per-prompt batch top-1 indicators
-(1/k for the k samples tied at the finite max, 0 for all others including non-finite samples) and UCB (μ(w) + κ_l σ(w),
-beta = κ_l², using UpperConfidenceBound for B = 1 and qUpperConfidenceBound for B > 1) optimized continuously on Δ via
-optimize_acqf (SLSQP with simplex equality constraint, raw_samples, num_restarts), with κ_l annealed linearly from
-config.bo.kappa_start to config.bo.kappa_end across the config.L outer steps. All observations (with outer step
-index, non-finite rewards normalized to -inf) are indexed by user prompt and scored just-in-time at proposal time;
-the outer loop tracks recent_prompts and retains only prompts used in the most recent config.max_steps outer steps. Responses are decoded greedily
-(temperature=0.0) when config.greedy is True or sampled under the client's default SAMPLING_PARAMS otherwise, from the
-product of the N distributions weighted by w.
+optimizes mixing weights w on the affine unit sphere S = {w : Σ w_i = 1, ||w - (1/N)1||_2 = 1} using a single exact
+BoTorch SingleTaskGP (fixed RBF lengthscale ell = √2, observation noise variance sigma² · 2^(age / H), frozen constant
+mean 0, outcome_transform=None) fit on per-prompt batch top-1 indicators (1/k for the k samples tied at the finite max,
+0 for all others including non-finite samples) and UCB (μ(w) + κ_l σ(w), beta = κ_l², using UpperConfidenceBound for
+B = 1 and qUpperConfidenceBound for B > 1) maximized over config.bo.num_candidates scrambled Sobol points on S via
+optimize_acqf_discrete, with κ_l annealed linearly from config.bo.kappa_start to config.bo.kappa_end across the config.L
+outer steps. All observations (with outer step index, non-finite rewards normalized to -inf) are indexed by user prompt
+and scored just-in-time at proposal time; the outer loop tracks recent_prompts and retains only prompts used in the most
+recent config.max_steps outer steps. Responses are decoded greedily (temperature=0.0) when config.greedy is True or
+sampled under the client's default SAMPLING_PARAMS otherwise, from the product of the N distributions weighted by w.
 
 Run python trainer/bo.py --config config/bo.py with an SGLang server and a tasks server on Tailscale.
 """
@@ -31,11 +30,11 @@ from absl import flags
 from botorch.acquisition.analytic import UpperConfidenceBound
 from botorch.acquisition.monte_carlo import qUpperConfidenceBound
 from botorch.models import SingleTaskGP
-from botorch.optim import optimize_acqf
-from botorch.utils.sampling import sample_simplex
+from botorch.optim import optimize_acqf_discrete
 from gpytorch.constraints import GreaterThan
 from gpytorch.kernels import RBFKernel
 from ml_collections import config_flags
+from scipy.stats import norm, qmc
 
 from trainer.base import BaseTrainer
 from trainer.scs import Trainer as SCSTrainer
@@ -52,17 +51,25 @@ def top1_indicator(rewards: list[float]) -> torch.Tensor:
     return winners / winners.sum()
 
 
-class BayesianOptimizer:
-    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt batch top-1 indicators using UCB and optimize_acqf.
+def sample_sphere(N: int, size: int) -> torch.Tensor:
+    """Draws size scrambled Sobol points uniformly on {w in R^N : 1^T w = 1, ||w - (1/N) 1||_2 = 1}."""
+    u = qmc.Sobol(d=N, scramble=True).random(size).clip(1e-6, 1.0 - 1e-6)
+    z = torch.as_tensor(norm.ppf(u), dtype=torch.float64)
+    z_centered = z - z.mean(dim=-1, keepdim=True)
+    return (1.0 / N) + z_centered / z_centered.norm(dim=-1, keepdim=True).clamp_min(1e-12)
 
-    Operates directly on the probability simplex Δ ⊂ R^N, retaining all (weights, rewards, steps) observations keyed by
-    user prompt with non-finite rewards normalized to -inf. At proposal time, build_gp maps each prompt's rewards to
-    top-1 indicators (1/k for ties at the finite max, 0 for all others including non-finite samples) just-in-time and
-    fits a single exact SingleTaskGP with outcome_transform=None, fixed RBF lengthscale ell = √(2(N-1)/(N(N+1))) (RMS
-    random-pair distance under Dirichlet(1)), observation noise variance sigma² · 2^(age / H) (or constant sigma² when
-    H is None), and frozen constant mean 0. Proposals maximize μ(w) + κ_l σ(w) (beta = κ_l², analytic
-    UpperConfidenceBound for size=1 and qUpperConfidenceBound for size>1) continuously on Δ via optimize_acqf (SLSQP),
-    with κ_l annealed linearly from kappa_start to kappa_end.
+
+class BayesianOptimizer:
+    """BoTorch-backed exact SingleTaskGP optimizer on per-prompt batch top-1 indicators using UCB on S.
+
+    Operates on the affine unit sphere S = {w in R^N : 1^T w = 1, ||w - (1/N) 1||_2 = 1}. Retains all (weights,
+    rewards, steps) observations keyed by user prompt with non-finite rewards normalized to -inf. At proposal time,
+    build_gp maps each prompt's rewards to top-1 indicators (1/k for ties at the finite max, 0 for all others including
+    non-finite samples) just-in-time and fits a single exact SingleTaskGP with outcome_transform=None, fixed RBF
+    lengthscale ell = √2 (RMS random-pair distance on S), observation noise variance sigma² · 2^(age / H) (or constant
+    sigma² when H is None), and frozen constant mean 0. Proposals maximize μ(w) + κ_l σ(w) (beta = κ_l², analytic
+    UpperConfidenceBound for size=1 and qUpperConfidenceBound for size>1) over num_candidates scrambled Sobol points on
+    S via optimize_acqf_discrete, with κ_l annealed linearly from kappa_start to kappa_end.
     """
 
     def __init__(
@@ -70,8 +77,7 @@ class BayesianOptimizer:
         N: int,
         *,
         sigma: float,
-        raw_samples: int = 1000,
-        num_restarts: int = 10,
+        num_candidates: int = 1024,
         H: float | None = 10.0,
         kappa_start: float = 2.0,
         kappa_end: float = 0.0,
@@ -80,19 +86,16 @@ class BayesianOptimizer:
             raise ValueError("N must be at least 2")
         if sigma <= 0:
             raise ValueError("sigma must be positive")
-        if raw_samples < 1:
-            raise ValueError("raw_samples must be at least 1")
-        if num_restarts < 1:
-            raise ValueError("num_restarts must be at least 1")
+        if num_candidates < 1:
+            raise ValueError("num_candidates must be at least 1")
         if H is not None and H <= 0:
             raise ValueError("H must be positive or None")
         if kappa_start < 0 or kappa_end < 0:
             raise ValueError("kappa_start and kappa_end must be non-negative")
         self.N = N
-        self.ell = math.sqrt(2.0 * (N - 1) / (N * (N + 1)))
+        self.ell = math.sqrt(2.0)
         self.sigma = sigma
-        self.raw_samples = raw_samples
-        self.num_restarts = num_restarts
+        self.num_candidates = num_candidates
         self.H = H
         self.kappa_start = kappa_start
         self.kappa_end = kappa_end
@@ -171,24 +174,15 @@ class BayesianOptimizer:
         return obs_weights, obs_advantages, reward_gp
 
     def propose(self, size: int, step: int, kappa: float) -> torch.Tensor:
-        """Selects a batch of size candidates maximizing UCB (beta = kappa^2) on Δ via optimize_acqf."""
+        """Selects a batch of size candidates maximizing UCB (beta = kappa^2) on S via optimize_acqf_discrete."""
         if not self.observations:
-            return sample_simplex(self.N, size, dtype=torch.float64)
+            return sample_sphere(self.N, size)
 
         _, _, reward_gp = self.build_gp(step)
         beta = kappa ** 2
         ucb = UpperConfidenceBound(reward_gp, beta=beta) if size == 1 else qUpperConfidenceBound(reward_gp, beta=beta)
-        bounds = torch.stack([torch.zeros(self.N), torch.ones(self.N)]).to(torch.float64)
-        equality_constraints = [(torch.arange(self.N), torch.ones(self.N, dtype=torch.float64), 1.0)]
-        candidates, _ = optimize_acqf(
-            ucb,
-            bounds=bounds,
-            q=size,
-            num_restarts=self.num_restarts,
-            raw_samples=self.raw_samples,
-            equality_constraints=equality_constraints,
-            sequential=size > 1,
-        )
+        choices = sample_sphere(self.N, self.num_candidates)
+        candidates, _ = optimize_acqf_discrete(ucb, q=size, choices=choices, unique=True)
         return candidates.detach().clone()
 
 

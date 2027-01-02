@@ -7,10 +7,9 @@ and evaluates each once: each to the task's prompt (without a system prompt) whi
 prompt_with_rewards built from up to config.E in-context examples selected per sample by config.in_contexts_selection:
 - "random": each sample draws min(config.E, len(dataset)) examples at random without replacement from the dataset.
 - "best": every sample shares the dataset's top 1 to config.E finite responses with distinct contexts and rewards.
-On prompt_with_rewards steps, when config.system_prompts is set to N system prompts, config.M samples are split equally
-across them (M // N samples per system prompt); when it is None, all config.M samples are generated without a system
-prompt. A step without a response of finite reward keeps the dataset unchanged, so the next step selects from it again,
-as the paper retries such a generation.
+On prompt_with_rewards steps, config.system_prompt (str or None) is applied to all config.M samples; when it is None,
+all config.M samples are generated without a system prompt. A step without a response of finite reward keeps the dataset
+unchanged, so the next step selects from it again, as the paper retries such a generation.
 
 Each step logs every reward and response to wandb, -inf and "" included.
 
@@ -37,8 +36,6 @@ class Trainer(BaseTrainer):
     def __init__(self, config):
         if config.in_contexts_selection not in ("random", "best"):
             raise ValueError(f"Unknown in_contexts_selection={config.in_contexts_selection!r}; expected 'random' or 'best'")
-        if config.system_prompts is not None and (not config.system_prompts or config.M % len(config.system_prompts) != 0):
-            raise ValueError("M must be a positive multiple of len(system_prompts)")
         super().__init__(config)
 
     @staticmethod
@@ -79,11 +76,7 @@ class Trainer(BaseTrainer):
         the dataset."""
         task, L, M, E = self.task, self.config.L, self.config.M, self.config.E
         mode = self.config.in_contexts_selection
-        if self.config.system_prompts is None:
-            system_prompts = [None] * M
-        else:
-            N = len(self.config.system_prompts)
-            system_prompts = [system_prompt for system_prompt in self.config.system_prompts for _ in range(M // N)]
+        system_prompts = [self.config.system_prompt] * M
         dataset = []
         for l in range(L):
             if dataset:
